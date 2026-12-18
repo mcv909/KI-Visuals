@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""
+Modul 3: Headless EGL/ModernGL Renderer -> FFmpeg HEVC (60 FPS).
+Einzel- und Batch-Mastering inkl. Track-DNA, 12 Sub-Varianten und Wayland-Zero-Copy-Playback.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+os.environ.setdefault("MESA_GL_VERSION_OVERRIDE", "3.3")
+os.environ.setdefault("MESA_GLSL_VERSION_OVERRIDE", "330")
+
+import moderngl
+import numpy as np
+
+from choreographer import SCENE_NAMES, choreograph_track
+from deconstructor import INBOX, LIBRARY, analyze_track, find_tracks
+
+ROOT = Path(__file__).resolve().parent.parent
+SHADERS = ROOT / "shaders"
+RENDERS = ROOT / "renders"
+
+VERTEX_SHADER = """
+#version 330
+in vec2 in_vert;
+out vec2 v_uv;
+void main() {
+    v_uv = in_vert * 0.5 + 0.5;
+    gl_Position = vec4(in_vert, 0.0, 1.0);
+}
+"""
+
+RESOLUTIONS = {
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+    "4k": (3840, 2160),
+}
+
+
+def set_u(prog: moderngl.Program, name: str, value) -> None:
+    if name in prog:
+        prog[name].value = value
+
+
+def build_output_path(audio_path: Path, res_key: str, start_sec: float, duration_sec: float) -> Path:
+    is_slice = start_sec > 0.0 or duration_sec > 0.0
+    slice_tag = f"_{int(start_sec)}s-{int(start_sec + duration_sec)}s" if is_slice else "_FULL"
+    return RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.mp4"
+
+
+def render_track(
+    audio_path: Path,
+    res_key: str = "1080p",
+    start_sec: float = 0.0,
+    duration_sec: float = 0.0,
+    crf: int = 19,
+    preset: str = "ultrafast",
+    shader_name: str = "procrastinatus.glsl",
+    overwrite: bool = False,
+) -> Path:
+    RENDERS.mkdir(parents=True, exist_ok=True)
+    expected_out = build_output_path(audio_path, res_key, start_sec, duration_sec)
+    if expected_out.exists() and not overwrite and start_sec == 0.0 and duration_sec == 0.0:
+        print(f"[SKIP] Master existiert bereits: {expected_out.name} (--overwrite zum Neu-Rendern)")
+        return expected_out
+
+    npz_path = analyze_track(audio_path, force=False)
+    choreo_path = choreograph_track(npz_path, force=False)
+
+    audio_data = dict(np.load(npz_path, allow_pickle=False))
+    choreo_data = dict(np.load(choreo_path, allow_pickle=False))
+
+    fps = int(audio_data["fps"])
+    total_frames = int(audio_data["n_frames"])
+    width, height = RESOLUTIONS[res_key]
+
+    start_frame = max(0, min(total_frames - 1, int(round(start_sec * fps))))
+    if duration_sec > 0.0:
+        end_frame = min(total_frames, start_frame + int(round(duration_sec * fps)))
+    else:
+        end_frame = total_frames
+
+    n_render = end_frame - start_frame
+    actual_start = start_frame / fps
+    actual_dur = n_render / fps
+
+    slice_tag = (
+        f"_{int(actual_start)}s-{int(actual_start + actual_dur)}s"
+        if (start_frame > 0 or end_frame < total_frames)
+        else "_FULL"
+    )
+    out_path = RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.mp4"
+
+    shader_path = SHADERS / shader_name
+    frag_src = shader_path.read_text(encoding="utf-8")
+
+    print(f"\n=== RENDER START: {audio_path.name} ===")
+    print(
+        f"Auflösung: {width}x{height} @ {fps} FPS | "
+        f"Abschnitt: {actual_start:.1f}s .. {actual_start + actual_dur:.1f}s ({n_render} Frames)"
+    )
+    print(f"Ziel:      {out_path.name}")
+
+    ctx = moderngl.create_standalone_context(backend="egl")
+    prog = ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=frag_src)
+
+    quad = np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype="f4")
+    vbo = ctx.buffer(quad.tobytes())
+    vao = ctx.simple_vertex_array(prog, vbo, "in_vert")
+
+    tex_a = ctx.texture((width, height), 4)
+    tex_b = ctx.texture((width, height), 4)
+    for t in (tex_a, tex_b):
+        t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        t.repeat_x = False
+        t.repeat_y = False
+
+    fbo_a = ctx.framebuffer(color_attachments=[tex_a])
+    fbo_b = ctx.framebuffer(color_attachments=[tex_b])
+    for fb in (fbo_a, fbo_b):
+        fb.use()
+        ctx.clear(0.0, 0.0, 0.0, 1.0)
+
+    spec_u8 = np.clip(audio_data["spec_128"].astype(np.float32) * 255.0, 0, 255).astype(np.uint8)
+    spec_padded = np.pad(spec_u8, ((63, 0), (0, 0)), mode="constant")
+    spec_tex = ctx.texture((128, 64), 1, dtype="f1")
+    spec_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+    spec_tex.repeat_x = False
+    spec_tex.repeat_y = False
+
+    track_seed = float(choreo_data["track_seed"])
+    accent = choreo_data["accent_rgb"]
+
+    set_u(prog, "u_spec_tex", 0)
+    set_u(prog, "u_prev_tex", 1)
+    set_u(prog, "u_res", (float(width), float(height)))
+    set_u(prog, "u_seed", track_seed)
+    set_u(prog, "u_accent", (float(accent[0]), float(accent[1]), float(accent[2])))
+
+    ffmpeg_cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{width}x{height}", "-r", str(fps),
+        "-i", "pipe:0",
+        "-ss", f"{actual_start:.3f}",
+        "-t", f"{actual_dur:.3f}",
+        "-i", str(audio_path),
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-vf", "vflip,format=yuv420p",
+        "-c:v", "libx265", "-preset", preset, "-crf", str(crf),
+        "-tag:v", "hvc1",
+        "-c:a", "aac", "-b:a", "320k",
+        "-shortest",
+        str(out_path),
+    ]
+
+    proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+    sub = audio_data["sub_pressure"]
+    low = audio_data["low_pulse"]
+    mid = audio_data["acid_mid"]
+    high = audio_data["high_air"]
+    kick = audio_data["kick_gate"]
+    glitch = audio_data["micro_glitch"]
+    tension = audio_data["lookahead_tension"]
+    centroid = audio_data["spectral_centroid"]
+
+    scene_w = choreo_data["scene_weights"]
+    scene_id = choreo_data["scene_id"]
+    variant = choreo_data["variant"]
+    complexity = choreo_data["complexity"]
+    asymmetry = choreo_data["asymmetry"]
+    feedback = choreo_data["feedback"]
+    beat_step = choreo_data["beat_step"]
+    glitch_step = choreo_data["glitch_step"]
+    phase = choreo_data["phase"]
+    invert = choreo_data["invert_strobe"]
+
+    warmup_start = max(0, start_frame - 30)
+    t0 = time.perf_counter()
+    ping = True
+
+    try:
+        for f in range(warmup_start, end_frame):
+            target_fbo = fbo_a if ping else fbo_b
+            prev_tex = tex_b if ping else tex_a
+            ping = not ping
+
+            win_spec = spec_padded[f : f + 64][::-1]
+            spec_tex.write(np.ascontiguousarray(win_spec).tobytes())
+
+            target_fbo.use()
+            spec_tex.use(location=0)
+            prev_tex.use(location=1)
+
+            set_u(prog, "u_time", float(f / fps))
+            set_u(prog, "u_phase", float(phase[f]))
+            set_u(prog, "u_sub", float(sub[f]))
+            set_u(prog, "u_low", float(low[f]))
+            set_u(prog, "u_mid", float(mid[f]))
+            set_u(prog, "u_high", float(high[f]))
+            set_u(prog, "u_kick", float(kick[f]))
+            set_u(prog, "u_glitch", float(glitch[f]))
+            set_u(prog, "u_tension", float(tension[f]))
+            set_u(prog, "u_centroid", float(centroid[f]))
+
+            sw = scene_w[f]
+            set_u(prog, "u_scene", (float(sw[0]), float(sw[1]), float(sw[2]), float(sw[3])))
+            set_u(prog, "u_variant", float(variant[f]))
+            set_u(prog, "u_complexity", float(complexity[f]))
+            set_u(prog, "u_asymmetry", float(asymmetry[f]))
+            set_u(prog, "u_feedback", float(feedback[f]))
+            set_u(prog, "u_invert", float(invert[f]))
+            set_u(prog, "u_beat_step", float(beat_step[f]))
+            set_u(prog, "u_glitch_step", float(glitch_step[f]))
+
+            vao.render(moderngl.TRIANGLE_STRIP)
+
+            if f >= start_frame:
+                raw_rgb = target_fbo.read(components=3)
+                assert proc.stdin is not None
+                proc.stdin.write(raw_rgb)
+
+                done = f - start_frame + 1
+                if done % 60 == 0 or done == n_render:
+                    elapsed = time.perf_counter() - t0
+                    rfps = done / max(elapsed, 1e-3)
+                    eta = (n_render - done) / max(rfps, 1e-3)
+                    reg_label = f"{SCENE_NAMES[int(scene_id[f])]}#v{int(variant[f])}"
+                    print(
+                        f"\r  [{done:5d}/{n_render}] {100.0 * done / n_render:5.1f}% | "
+                        f"{rfps:5.1f} FPS | ETA {eta:5.1f}s | {reg_label:<23}",
+                        end="",
+                        flush=True,
+                    )
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        ret = proc.wait()
+        vao.release()
+        vbo.release()
+        prog.release()
+        spec_tex.release()
+        fbo_a.release()
+        fbo_b.release()
+        tex_a.release()
+        tex_b.release()
+        ctx.release()
+
+    print()
+    if ret != 0:
+        raise RuntimeError(f"FFmpeg beendete sich mit Fehlercode {ret}")
+
+    total_dt = time.perf_counter() - t0
+    size_mb = out_path.stat().st_size / 1048576
+    print(f"[OK] Fertig in {total_dt:.1f}s ({size_mb:.1f} MB) -> {out_path}")
+    return out_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Procrastinatus 60-FPS GPU/HEVC Renderer")
+    parser.add_argument("query", help="Teilname des Tracks (z.B. 'locomotion') oder 'all' für Batch-Modus")
+    parser.add_argument("--res", choices=list(RESOLUTIONS.keys()), default="1080p", help="720p, 1080p oder 4k")
+    parser.add_argument("--start", type=float, default=0.0, help="Startzeit in Sekunden")
+    parser.add_argument("--duration", type=float, default=0.0, help="Dauer in Sekunden (0 = ganzer Track)")
+    parser.add_argument("--crf", type=int, default=19, help="HEVC Qualitätsfaktor (kleiner = schärfer)")
+    parser.add_argument("--preset", default="ultrafast", help="x265 Preset (ultrafast, superfast, fast)")
+    parser.add_argument("--overwrite", action="store_true", help="Vorhandene Master-Videos überschreiben")
+    parser.add_argument("--move-inbox", action="store_true", help="Fertige Tracks aus inbox nach library verschieben")
+    parser.add_argument("--play", action="store_true", help="Direkt nach dem Rendern im Vollbild abspielen")
+    args = parser.parse_args()
+
+    tracks = find_tracks(args.query)
+    if not tracks:
+        print(f"Kein Track passend zu '{args.query}' in music/inbox oder music/library gefunden.")
+        sys.exit(1)
+
+    is_batch = args.query.lower() == "all"
+    target_tracks = tracks if is_batch else [tracks[0]]
+    if not is_batch and len(tracks) > 1:
+        print(f"[INFO] Mehrere Treffer für '{args.query}', nutze: {tracks[0].name}")
+
+    rendered_videos = []
+    for idx, track in enumerate(target_tracks, start=1):
+        if is_batch:
+            print(f"\n================ BATCH [{idx}/{len(target_tracks)}]: {track.name} ================")
+        try:
+            out_video = render_track(
+                track,
+                res_key=args.res,
+                start_sec=args.start,
+                duration_sec=args.duration,
+                crf=args.crf,
+                preset=args.preset,
+                overwrite=args.overwrite,
+            )
+            rendered_videos.append(out_video)
+
+            if args.move_inbox and track.parent == INBOX and args.start == 0.0 and args.duration == 0.0:
+                LIBRARY.mkdir(parents=True, exist_ok=True)
+                dest = LIBRARY / track.name
+                shutil.move(str(track), str(dest))
+                print(f"[LIBRARY] Verschoben nach: {dest}")
+        except Exception as exc:
+            print(f"[FEHLER] Track '{track.name}' fehlgeschlagen: {exc}")
+            if not is_batch:
+                sys.exit(1)
+
+    if args.play and rendered_videos:
+        subprocess.run(
+            [
+                "mpv",
+                "--fs",
+                "--vo=dmabuf-wayland",
+                "--hwdec=auto",
+                "--cursor-autohide=always",
+                *(str(v) for v in rendered_videos),
+            ],
+            check=False,
+        )
+
+
+if __name__ == "__main__":
+    main()

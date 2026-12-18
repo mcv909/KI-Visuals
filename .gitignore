@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Lokale Medien & Vorberechnungen
+music/
+cache/
+renders/
+*.mp3
+*.flac
+*.wav
+*.ogg
+*.m4a
+*.aac
+*.mp4
+*.mkv
+*.mov
+*.npz
+.vscode/
