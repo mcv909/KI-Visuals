@@ -94,6 +94,7 @@ def render_track(
         else "_FULL"
     )
     out_path = RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.mp4"
+    tmp_path = RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.part.mp4"
 
     shader_path = SHADERS / shader_name
     frag_src = shader_path.read_text(encoding="utf-8")
@@ -155,7 +156,7 @@ def render_track(
         "-tag:v", "hvc1",
         "-c:a", "aac", "-b:a", "320k",
         "-shortest",
-        str(out_path),
+        str(tmp_path),
     ]
 
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
@@ -252,9 +253,12 @@ def render_track(
         ctx.release()
 
     print()
-    if ret != 0:
-        raise RuntimeError(f"FFmpeg beendete sich mit Fehlercode {ret}")
+    if ret != 0 and tmp_path.exists(): tmp_path.unlink()
+    if tmp_path.exists():
+        tmp_path.unlink()
+    raise RuntimeError(f"FFmpeg beendete sich mit Fehlercode {ret}")
 
+    tmp_path.replace(out_path)
     total_dt = time.perf_counter() - t0
     size_mb = out_path.stat().st_size / 1048576
     print(f"[OK] Fertig in {total_dt:.1f}s ({size_mb:.1f} MB) -> {out_path}")
