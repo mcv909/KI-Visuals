@@ -230,14 +230,23 @@ def render_track(
                 if done % 60 == 0 or done == n_render:
                     elapsed = time.perf_counter() - t0
                     rfps = done / max(elapsed, 1e-3)
-                    eta = (n_render - done) / max(rfps, 1e-3)
+                    eta_min = ((n_render - done) / max(rfps, 1e-3)) / 60.0
+                    pct = 100.0 * done / n_render
                     reg_label = f"{SCENE_NAMES[int(scene_id[f])]}#v{int(variant[f])}"
-                    print(
-                        f"\r  [{done:5d}/{n_render}] {100.0 * done / n_render:5.1f}% | "
-                        f"{rfps:5.1f} FPS | ETA {eta:5.1f}s | {reg_label:<23}",
-                        end="",
-                        flush=True,
+                    line = (
+                        f"[{done:5d}/{n_render}] {pct:5.1f}% | "
+                        f"{rfps:5.1f} FPS | ETA {eta_min:5.1f}m | {reg_label:<23}"
                     )
+                    status_file = ROOT / "cache" / "render_status.txt"
+                    status_file.write_text(
+                        f"{audio_path.name}\n{line}\n",
+                        encoding="utf-8",
+                    )
+                    if sys.stdout.isatty():
+                        print(f"\r  {line}", end="", flush=True)
+                    elif done % 600 == 0 or done == n_render:
+                        print(f"  {line}", flush=True)
+                
     finally:
         if proc.stdin:
             proc.stdin.close()
