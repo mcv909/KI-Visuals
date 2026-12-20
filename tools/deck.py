@@ -1,26 +1,19 @@
 #!/usr/bin/env python3
 """
-AIM // DECK - Konstruktivistischer 4K-Vollbild-Mediaplayer (100% Tastatursteuerung).
-Vereint 4K60-HEVC-Master (renders/) und Audio-Tracks (music/inbox & music/library)
-inkl. Auto-UCA222-Routing, Live-Audio-Sync und .npz-Telemetrie-Vorschau.
+AIM // DECK - Konstruktivistischer 4K-Vollbild-Mediaplayer (Tastatursteuerung).
+Fixes: Wayland/labwc Post-Map Fullscreen, zentriertes 10-Slot-Karussell,
+doppelte ESC/Backspace-Rückkehr aus 4K-Videos, Boot-Display-Wait & USB-Import [U].
 """
 import json
 import os
 import random
+import shutil
 import socket
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-try:
-    import tkinter as tk
-except ImportError:
-    print("Tkinter fehlt. Bitte einmal installieren: sudo apt install -y python3-tk")
-    sys.exit(1)
-
-import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERS = ROOT / "renders"
@@ -31,6 +24,8 @@ CACHE = ROOT / "cache"
 SETTINGS_PATH = CACHE / "deck_settings.json"
 MPV_INPUT_CONF = CACHE / "mpv_deck_input.conf"
 IPC_SOCK = Path(f"/tmp/aim_deck_mpv_{os.getuid()}.sock")
+ACTIVITY_FILE = Path(f"/tmp/aim_last_activity_{os.getuid()}")
+ASLEEP_FLAG = Path(f"/tmp/aim_tv_asleep_{os.getuid()}")
 
 AUDIO_EXTS = {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
 USB_KEYWORDS = ("codec", "uca222", "uca202", "pcm2902", "burr-brown", "usb")
@@ -39,7 +34,7 @@ BG_MAIN = "#050505"
 BG_PANEL = "#0B0C0E"
 BG_SEL = "#17191E"
 FG_WHITE = "#F2F4F8"
-FG_DIM = "#6E737B"
+FG_DIM = "#7A808A"
 FG_GRID = "#23262D"
 ACCENT_DEFAULT = "#FF2E12"
 
@@ -53,30 +48,82 @@ ACCENT_HEX = {
 
 MPV_KEYMAP = """
 SPACE cycle pause
+PLAYPAUSE cycle pause
+PAUSE cycle pause
+ENTER playlist-next
+KP_ENTER playlist-next
+n playlist-next
+PGDWN playlist-next
+NEXT playlist-next
+p playlist-prev
+PGUP playlist-prev
+PREV playlist-prev
 LEFT seek -10
 RIGHT seek 10
 Shift+LEFT seek -30
 Shift+RIGHT seek 30
-UP add volume 5
-DOWN add volume -5
-0 add volume 5
-9 add volume -5
-m cycle mute
-n playlist-next
-p playlist-prev
-PGDWN playlist-next
-PGUP playlist-prev
-> playlist-next
-< playlist-prev
-+ add audio-delay 0.005
-= add audio-delay 0.005
-- add audio-delay -0.005
+UP add volume 5 ; show-text "VOL: ${volume}%" 1200
+DOWN add volume -5 ; show-text "VOL: ${volume}%" 1200
+0 add volume 5 ; show-text "VOL: ${volume}%" 1200
+9 add volume -5 ; show-text "VOL: ${volume}%" 1200
+VOLUME_UP add volume 5 ; show-text "VOL: ${volume}%" 1200
+VOLUME_DOWN add volume -5 ; show-text "VOL: ${volume}%" 1200
+m cycle mute ; show-text "MUTE: ${mute}" 1200
+MUTE cycle mute ; show-text "MUTE: ${mute}" 1200
++ add audio-delay 0.005 ; show-text "SYNC: ${audio-delay}" 1400
+= add audio-delay 0.005 ; show-text "SYNC: ${audio-delay}" 1400
+- add audio-delay -0.005 ; show-text "SYNC: ${audio-delay}" 1400
 i show-text "${playlist-pos-1}/${playlist-count} // ${media-title}\\n${time-pos} / ${duration}   |   VOL: ${volume}%   |   SYNC: ${audio-delay}" 2500
 TAB show-text "${playlist-pos-1}/${playlist-count} // ${media-title}\\n${time-pos} / ${duration}   |   VOL: ${volume}%   |   SYNC: ${audio-delay}" 2500
-q quit
 ESC quit
 BS quit
+b quit
+q quit
+MENU quit
+HOMEPAGE quit
 """
+
+
+def wait_for_display_env(timeout_sec: float = 25.0) -> dict[str, str]:
+    """Wartet beim Systemstart, bis Wayland und Xwayland bereitstehen."""
+    runtime_dir = Path(f"/run/user/{os.getuid()}")
+    deadline = time.time() + timeout_sec
+
+    while time.time() < deadline:
+        if runtime_dir.exists():
+            os.environ.setdefault("XDG_RUNTIME_DIR", str(runtime_dir))
+            w_socks = sorted(
+                p.name for p in runtime_dir.glob("wayland-*") if not p.name.endswith(".lock")
+            )
+            if w_socks:
+                os.environ.setdefault("WAYLAND_DISPLAY", w_socks[0])
+
+        x_socks = sorted(Path("/tmp/.X11-unix").glob("X*"))
+        if x_socks:
+            disp_num = "0" if Path("/tmp/.X11-unix/X0").exists() else x_socks[0].name[1:]
+            os.environ.setdefault("DISPLAY", f":{disp_num}")
+
+        if "WAYLAND_DISPLAY" in os.environ and "DISPLAY" in os.environ:
+            break
+        time.sleep(0.5)
+
+    os.environ.setdefault("DISPLAY", ":0")
+    return os.environ.copy()
+
+
+def touch_activity(env: dict[str, str], wake_tv: bool = True) -> None:
+    try:
+        ACTIVITY_FILE.touch()
+    except OSError:
+        pass
+    if wake_tv and ASLEEP_FLAG.exists():
+        ASLEEP_FLAG.unlink(missing_ok=True)
+        subprocess.Popen(
+            ["wlopm", "--on", "*"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 @dataclass
@@ -84,25 +131,12 @@ class TrackItem:
     stem: str
     audio_path: Path | None
     video_path: Path | None
-    badge: str  # "4K", "HD", "720", "AUD"
+    badge: str
     npz_path: Path | None
     json_path: Path | None
 
 
-def build_display_env() -> dict[str, str]:
-    env = os.environ.copy()
-    runtime_dir = Path(f"/run/user/{os.getuid()}")
-    if "XDG_RUNTIME_DIR" not in env and runtime_dir.exists():
-        env["XDG_RUNTIME_DIR"] = str(runtime_dir)
-    if "WAYLAND_DISPLAY" not in env and runtime_dir.exists():
-        sockets = sorted(p.name for p in runtime_dir.glob("wayland-*") if not p.name.endswith(".lock"))
-        if sockets:
-            env["WAYLAND_DISPLAY"] = sockets[0]
-    return env
-
-
 def list_mpv_audio_devices(env: dict[str, str]) -> list[tuple[str, str]]:
-    """Liefert [(mpv_id, label), ...] für PipeWire/ALSA-Ausgänge."""
     devices = [("auto", "AUTO (UCA222 -> HDMI)")]
     proc = subprocess.run(
         ["mpv", "--audio-device=help"],
@@ -121,8 +155,7 @@ def list_mpv_audio_devices(env: dict[str, str]) -> list[tuple[str, str]]:
             if len(parts) >= 3:
                 dev_id = parts[1]
                 desc = parts[2].strip().strip("()")
-                short = desc[:34] if desc else dev_id
-                devices.append((dev_id, short))
+                devices.append((dev_id, desc[:34] if desc else dev_id))
     return devices
 
 
@@ -137,7 +170,19 @@ def resolve_auto_usb(devices: list[tuple[str, str]]) -> tuple[str | None, str]:
 
 class AimDeck:
     def __init__(self) -> None:
-        self.env = build_display_env()
+        self.env = wait_for_display_env()
+        touch_activity(self.env, wake_tv=False)
+
+        try:
+            import tkinter as tk
+        except ImportError:
+            print("Tkinter fehlt: sudo apt install -y python3-tk")
+            sys.exit(1)
+        self.tk = tk
+
+        import numpy as np
+        self.np = np
+
         CACHE.mkdir(parents=True, exist_ok=True)
         MPV_INPUT_CONF.write_text(MPV_KEYMAP.strip() + "\n", encoding="utf-8")
 
@@ -153,7 +198,7 @@ class AimDeck:
         self.volume: int = int(self.settings.get("volume", 85))
         self.audio_delay: float = float(self.settings.get("audio_delay", 0.0))
         self.shuffle: bool = bool(self.settings.get("shuffle", False))
-        self.loop_mode: str = str(self.settings.get("loop_mode", "ALL"))  # OFF, ALL, ONE
+        self.loop_mode: str = str(self.settings.get("loop_mode", "ALL"))
         self.videos_only: bool = bool(self.settings.get("videos_only", False))
 
         self.all_tracks: list[TrackItem] = []
@@ -161,13 +206,14 @@ class AimDeck:
         self.blueprint_cache: dict[str, dict] = {}
         self.selected_idx: int = 0
         self.scroll_top: int = 0
+        self.known_full_videos: int = -1
+        self.last_auto_scan: float = 0.0
 
         self.filter_active: bool = False
         self.filter_query: str = ""
 
-        # Playback State
         self.proc: subprocess.Popen | None = None
-        self.play_mode: str = "IDLE"  # IDLE, VIDEO, AUDIO
+        self.play_mode: str = "IDLE"
         self.active_playlist: list[TrackItem] = []
         self.playing_stem: str = ""
         self.time_pos: float = 0.0
@@ -176,30 +222,37 @@ class AimDeck:
         self.last_ipc_sync: float = 0.0
         self.status_msg: str = "READY"
 
-        # Tkinter Fullscreen Setup
         self.root = tk.Tk()
         self.root.title("AIM // DECK")
         self.root.configure(bg=BG_MAIN)
-        self.root.attributes("-fullscreen", True)
         self.root.config(cursor="none")
 
-        self.width = max(1280, self.root.winfo_screenwidth())
-        self.height = max(720, self.root.winfo_screenheight())
+        sw = max(1024, self.root.winfo_screenwidth())
+        sh = max(600, self.root.winfo_screenheight())
+        self.width = sw
+        self.height = sh
+        self.root.geometry(f"{sw}x{sh}+0+0")
 
-        self.canvas = tk.Canvas(
-            self.root,
-            bg=BG_MAIN,
-            highlightthickness=0,
-            bd=0,
-        )
+        self.canvas = tk.Canvas(self.root, bg=BG_MAIN, highlightthickness=0, bd=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
 
         self.canvas.bind("<Configure>", self._on_resize)
         self.root.bind("<KeyPress>", self._on_key)
+        self.root.bind("<F11>", lambda _e: self._enter_fullscreen())
         self.root.protocol("WM_DELETE_WINDOW", self.quit_deck)
+
+        # Erst Fenster mappen, danach Fullscreen anfordern -> verhindert labwc/Xwayland-Versatz
+        self.root.update_idletasks()
+        self.root.after(200, self._enter_fullscreen)
 
         self.rescan_library()
         self._tick()
+
+    def _enter_fullscreen(self) -> None:
+        self.root.attributes("-fullscreen", True)
+        self.root.lift()
+        self.root.focus_force()
+        self._draw()
 
     def _load_settings(self) -> dict:
         if SETTINGS_PATH.exists():
@@ -223,6 +276,14 @@ class AimDeck:
         except Exception:
             pass
 
+    def _count_finished_videos(self) -> int:
+        if not RENDERS.exists():
+            return 0
+        return sum(
+            1 for p in RENDERS.glob("*_FULL.mp4")
+            if not p.name.endswith(".part.mp4") and (time.time() - p.stat().st_mtime >= 5.0)
+        )
+
     def rescan_library(self) -> None:
         audio_map: dict[str, Path] = {}
         for folder in (LIBRARY, INBOX):
@@ -236,8 +297,7 @@ class AimDeck:
             for p in sorted(RENDERS.glob("*.mp4")):
                 if p.name.endswith(".part.mp4"):
                     continue
-                # Ignoriere Dateien, in die ffmpeg gerade noch aktiv schreibt (< 8s alt)
-                if time.time() - p.stat().st_mtime < 8.0:
+                if time.time() - p.stat().st_mtime < 5.0:
                     continue
                 for tag, badge in (("_4k60_FULL", "4K"), ("_1080p60_FULL", "HD"), ("_720p60_FULL", "720")):
                     if p.stem.endswith(tag):
@@ -267,12 +327,49 @@ class AimDeck:
                 )
             )
 
+        prev_stem = self.filtered_tracks[self.selected_idx].stem if self.filtered_tracks else ""
         self.all_tracks = items
-        self._apply_filter()
+        self.known_full_videos = self._count_finished_videos()
+        self._apply_filter(preserve_stem=prev_stem)
         n_4k = sum(1 for t in items if t.badge == "4K")
-        self.status_msg = f"BIBLIOTHEK GELADEN: {len(items)} TRACKS ({n_4k}x 4K MASTER)"
+        self.status_msg = f"BIBLIOTHEK: {len(items)} TRACKS ({n_4k}x 4K MASTER)"
 
-    def _apply_filter(self) -> None:
+    def import_usb_tracks(self) -> None:
+        """Kopiert neue Audiodateien von angesteckten USB-Sticks direkt nach music/inbox."""
+        user = os.environ.get("USER", "marc")
+        mount_roots = [Path(f"/media/{user}"), Path(f"/run/media/{user}")]
+        existing = set()
+        for folder in (INBOX, LIBRARY):
+            if folder.exists():
+                existing.update(p.name.lower() for p in folder.iterdir() if p.is_file())
+
+        INBOX.mkdir(parents=True, exist_ok=True)
+        found_drives = 0
+        copied = 0
+
+        for m_root in mount_roots:
+            if not m_root.exists():
+                continue
+            for drive in sorted(m_root.iterdir()):
+                if not drive.is_dir():
+                    continue
+                found_drives += 1
+                for p in sorted(drive.rglob("*")):
+                    if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in AUDIO_EXTS:
+                        if p.name.lower() not in existing:
+                            shutil.copy2(p, INBOX / p.name)
+                            existing.add(p.name.lower())
+                            copied += 1
+
+        if found_drives == 0:
+            self.status_msg = "KEIN USB-STICK UNTER /media GEFUNDEN"
+        elif copied == 0:
+            self.status_msg = "USB GEPRÜFT: KEINE NEUEN AUDIO-TRACKS"
+        else:
+            self.rescan_library()
+            self.status_msg = f"USB-IMPORT: {copied} NEUE TRACK(S) IN INBOX KOPIERT (RENDER QUEUE AKTIV)"
+
+    def _apply_filter(self, preserve_stem: str = "") -> None:
         q = self.filter_query.strip().lower()
         res = self.all_tracks
         if self.videos_only:
@@ -280,13 +377,28 @@ class AimDeck:
         if q:
             res = [t for t in res if q in t.stem.lower()]
         self.filtered_tracks = res
+
+        if preserve_stem:
+            for idx, t in enumerate(self.filtered_tracks):
+                if t.stem == preserve_stem:
+                    self.selected_idx = idx
+                    return
         if self.selected_idx >= len(self.filtered_tracks):
             self.selected_idx = max(0, len(self.filtered_tracks) - 1)
+
+    def _select_stem(self, stem: str) -> None:
+        if not stem:
+            return
+        for idx, item in enumerate(self.filtered_tracks):
+            if item.stem == stem:
+                self.selected_idx = idx
+                break
 
     def _get_blueprint(self, item: TrackItem) -> dict:
         if item.stem in self.blueprint_cache:
             return self.blueprint_cache[item.stem]
 
+        np = self.np
         info = {
             "duration": 0.0,
             "scenes": 0,
@@ -297,7 +409,6 @@ class AimDeck:
             "sub_curve": None,
             "kick_curve": None,
             "glitch_curve": None,
-            "fps": 60,
         }
 
         if item.json_path and item.json_path.exists():
@@ -315,18 +426,18 @@ class AimDeck:
             try:
                 with np.load(item.npz_path, allow_pickle=False) as z:
                     info["duration"] = float(z["duration_sec"])
-                    info["fps"] = int(z["fps"])
                     sub = z["sub_pressure"].astype(np.float32)
                     kick = z["kick_gate"].astype(np.float32)
                     glitch = z["micro_glitch"].astype(np.float32)
                     n = len(sub)
                     if n >= 96:
                         edges = np.linspace(0, n, 97, dtype=np.int32)
-                        b_sub = np.array([np.mean(sub[edges[i] : edges[i + 1]]) for i in range(96)], dtype=np.float32)
-                        b_gl = np.array([np.max(glitch[edges[i] : edges[i + 1]]) for i in range(96)], dtype=np.float32)
-                        info["bars_sub"] = b_sub
-                        info["bars_glitch"] = b_gl
-                    # Kompakte 15-Hz-Kurven für Live-Audio-Telemetrie im RAM halten (~35 KB pro Track)
+                        info["bars_sub"] = np.array(
+                            [np.mean(sub[edges[i] : edges[i + 1]]) for i in range(96)], dtype=np.float32
+                        )
+                        info["bars_glitch"] = np.array(
+                            [np.max(glitch[edges[i] : edges[i + 1]]) for i in range(96)], dtype=np.float32
+                        )
                     info["sub_curve"] = sub[::4].copy()
                     info["kick_curve"] = kick[::4].copy()
                     info["glitch_curve"] = glitch[::4].copy()
@@ -340,11 +451,10 @@ class AimDeck:
         if not IPC_SOCK.exists():
             return None
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(0.025)
+        sock.settimeout(0.03)
         try:
             sock.connect(str(IPC_SOCK))
-            payload = (json.dumps({"command": command}) + "\n").encode("utf-8")
-            sock.sendall(payload)
+            sock.sendall((json.dumps({"command": command}) + "\n").encode("utf-8"))
             data = b""
             while not data.endswith(b"\n"):
                 chunk = sock.recv(4096)
@@ -361,22 +471,24 @@ class AimDeck:
             sock.close()
         return None
 
-    def stop_playback(self) -> None:
+    def stop_playback(self, focus_deck: bool = True) -> None:
+        last_stem = self.playing_stem
         if self.proc is not None and self.proc.poll() is None:
             self._ipc_request(["quit"])
             try:
-                self.proc.wait(timeout=0.5)
+                self.proc.wait(timeout=0.6)
             except subprocess.TimeoutExpired:
                 self.proc.terminate()
         self.proc = None
-        if IPC_SOCK.exists():
-            try:
-                IPC_SOCK.unlink()
-            except OSError:
-                pass
+        IPC_SOCK.unlink(missing_ok=True)
         self.play_mode = "IDLE"
         self.playing_stem = ""
         self.paused = False
+        if last_stem:
+            self._select_stem(last_stem)
+        if focus_deck:
+            self.root.lift()
+            self.root.focus_force()
 
     def _audio_device_args(self) -> tuple[list[str], str]:
         dev_id, label = self.audio_devices[self.dev_index]
@@ -397,7 +509,6 @@ class AimDeck:
             pool = [t for t in self.filtered_tracks if t.video_path is not None]
         else:
             pool = [t for t in self.filtered_tracks if (t.audio_path or t.video_path)]
-
         if not pool:
             return
 
@@ -409,7 +520,10 @@ class AimDeck:
             start_pos = next((i for i, t in enumerate(pool) if t.stem == chosen.stem), 0)
             playlist = pool[start_pos:] + pool[:start_pos]
 
-        self.stop_playback()
+        self.stop_playback(focus_deck=False)
+        # Verwaiste externe mpv-Prozesse beenden, damit kein alter Player den TV blockiert
+        subprocess.run(["pkill", "-u", str(os.getuid()), "-x", "mpv"], check=False)
+
         self.active_playlist = playlist
         dev_args, _ = self._audio_device_args()
 
@@ -425,6 +539,7 @@ class AimDeck:
                 "--fs",
                 "--vo=dmabuf-wayland",
                 "--hwdec=auto",
+                "--no-input-default-bindings",
                 "--cursor-autohide=always",
                 "--osc=no",
                 "--osd-level=1",
@@ -446,7 +561,7 @@ class AimDeck:
             ]
             self.play_mode = "VIDEO"
             self.playing_stem = chosen.stem
-            self.status_msg = f"4K ZERO-COPY AKTIV // {chosen.stem}"
+            self.status_msg = f"4K VIDEO AKTIV // {chosen.stem}"
         else:
             files = [str(t.audio_path or t.video_path) for t in playlist]
             cmd = [
@@ -474,16 +589,46 @@ class AimDeck:
         )
 
     def _on_resize(self, event) -> None:
-        self.width = max(640, event.width)
-        self.height = max(480, event.height)
-        self._draw()
+        if event.width > 300 and event.height > 300:
+            self.width = event.width
+            self.height = event.height
+            self._draw()
 
     def _on_key(self, event) -> None:
+        touch_activity(self.env, wake_tv=True)
         key = event.keysym
         ch = event.char
 
+        # 1) Falls Wayland den Tastaturfokus während eines 4K-Videos auf dem Deck belässt:
+        #    exakt identische Steuerung per IPC + sofortige Rückkehr ins Mediacenter bei ESC/Backspace!
+        if self.play_mode == "VIDEO":
+            if key in ("Escape", "BackSpace") or ch in ("b", "q", "x"):
+                self.stop_playback(focus_deck=True)
+                self.status_msg = "TRACK-AUSWAHL"
+                self._draw()
+            elif key in ("Return", "KP_Enter", "Next") or ch == "n":
+                self._ipc_request(["playlist-next"])
+            elif key == "Prior" or ch == "p":
+                self._ipc_request(["playlist-prev"])
+            elif key == "space":
+                self._ipc_request(["cycle", "pause"])
+            elif key == "Left":
+                self._ipc_request(["seek", -10, "relative"])
+            elif key == "Right":
+                self._ipc_request(["seek", 10, "relative"])
+            elif key == "Up" or ch == "0":
+                self._adjust_volume(5)
+            elif key == "Down" or ch == "9":
+                self._adjust_volume(-5)
+            elif ch in ("+", "="):
+                self._adjust_delay(0.005)
+            elif ch == "-":
+                self._adjust_delay(-0.005)
+            return
+
+        # 2) Textsuche im Mediacenter
         if self.filter_active:
-            if key in ("Escape",):
+            if key == "Escape":
                 self.filter_query = ""
                 self.filter_active = False
                 self._apply_filter()
@@ -498,18 +643,19 @@ class AimDeck:
             self._draw()
             return
 
+        # 3) Reguläre Navigation im Mediacenter
         n = len(self.filtered_tracks)
         if key in ("Up", "k") and n > 0:
             self.selected_idx = (self.selected_idx - 1) % n
         elif key in ("Down", "j") and n > 0:
             self.selected_idx = (self.selected_idx + 1) % n
-        elif key == "Prior" and n > 0:  # PageUp
-            self.selected_idx = max(0, self.selected_idx - 12)
-        elif key == "Next" and n > 0:  # PageDown
-            self.selected_idx = min(n - 1, self.selected_idx + 12)
-        elif key in ("Home",) and n > 0:
+        elif key == "Prior" and n > 0:
+            self.selected_idx = max(0, self.selected_idx - 8)
+        elif key == "Next" and n > 0:
+            self.selected_idx = min(n - 1, self.selected_idx + 8)
+        elif key == "Home" and n > 0:
             self.selected_idx = 0
-        elif key in ("End",) and n > 0:
+        elif key == "End" and n > 0:
             self.selected_idx = n - 1
         elif key in ("Return", "KP_Enter"):
             self.start_selected(force_audio_only=False)
@@ -520,12 +666,12 @@ class AimDeck:
                 self._ipc_request(["cycle", "pause"])
             else:
                 self.start_selected(force_audio_only=False)
-        elif ch == "x" or key == "Escape":
+        elif ch == "x" or key in ("Escape", "BackSpace"):
             if self.filter_query:
                 self.filter_query = ""
                 self._apply_filter()
             elif self.play_mode != "IDLE":
-                self.stop_playback()
+                self.stop_playback(focus_deck=True)
                 self.status_msg = "STOPPED"
         elif key == "Left" and self.play_mode == "AUDIO":
             self._ipc_request(["seek", -10, "relative"])
@@ -561,6 +707,8 @@ class AimDeck:
             self.status_msg = f"AUDIO-AUSGANG -> {lbl}"
             if self.play_mode == "AUDIO":
                 self.start_selected(force_audio_only=True)
+        elif ch == "u":
+            self.import_usb_tracks()
         elif ch == "/":
             self.filter_active = True
         elif ch == "r":
@@ -589,21 +737,20 @@ class AimDeck:
 
         if self.proc is not None:
             if self.proc.poll() is not None:
-                was_video = self.play_mode == "VIDEO"
-                self.stop_playback()
+                self.stop_playback(focus_deck=True)
                 self._save_settings()
-                self.status_msg = "READY"
-                if was_video:
-                    self.root.lift()
-                    self.root.focus_force()
-            elif self.play_mode == "VIDEO" and (now - self.last_ipc_sync > 0.7):
+                self.status_msg = "TRACK-AUSWAHL"
+            elif self.play_mode == "VIDEO" and (now - self.last_ipc_sync > 0.6):
                 self.last_ipc_sync = now
                 vol = self._ipc_request(["get_property", "volume"])
                 dly = self._ipc_request(["get_property", "audio-delay"])
+                p_idx = self._ipc_request(["get_property", "playlist-pos"])
                 if isinstance(vol, (int, float)):
                     self.volume = int(round(vol))
                 if isinstance(dly, (int, float)):
                     self.audio_delay = round(float(dly), 3)
+                if isinstance(p_idx, int) and 0 <= p_idx < len(self.active_playlist):
+                    self.playing_stem = self.active_playlist[p_idx].stem
             elif self.play_mode == "AUDIO":
                 if now - self.last_ipc_sync > 0.15:
                     dt = now - self.last_ipc_sync
@@ -624,6 +771,13 @@ class AimDeck:
                         self.playing_stem = self.active_playlist[p_idx].stem
                 elif not self.paused:
                     self.time_pos += 0.04
+        else:
+            # Prüfe im Leerlauf alle 10s, ob der Worker im Hintergrund ein neues 4K-Video fertiggestellt hat
+            if now - self.last_auto_scan > 10.0:
+                self.last_auto_scan = now
+                cur_vids = self._count_finished_videos()
+                if cur_vids != self.known_full_videos:
+                    self.rescan_library()
 
         if self.play_mode != "VIDEO":
             self._draw()
@@ -640,27 +794,29 @@ class AimDeck:
         c = self.canvas
         c.delete("all")
 
-        w, h = self.width, self.height
-        sc = max(0.85, min(2.2, h / 1080.0))
-        pad = int(28 * sc)
+        cw = c.winfo_width()
+        ch_px = c.winfo_height()
+        w = cw if cw > 300 else self.width
+        h = ch_px if ch_px > 300 else self.height
 
-        f_title = ("Monospace", int(15 * sc), "bold")
-        f_meta = ("Monospace", int(11 * sc))
-        f_row = ("Monospace", int(12 * sc))
-        f_row_b = ("Monospace", int(12 * sc), "bold")
-        f_small = ("Monospace", int(10 * sc))
+        sc = max(0.75, min(2.0, h / 1080.0))
+        pad = int(36 * sc)
 
-        # Aktuelles Akzentprofil bestimmen
-        active_item = None
-        if self.filtered_tracks:
-            active_item = self.filtered_tracks[self.selected_idx]
+        # Negative Schriftgrößen erzwingen exakte Pixelhöhen (unabhängig von falschen TV-EDID-DPI-Werten)
+        f_title = ("Monospace", -max(14, int(22 * sc)), "bold")
+        f_meta = ("Monospace", -max(11, int(15 * sc)))
+        f_row = ("Monospace", -max(12, int(17 * sc)))
+        f_row_b = ("Monospace", -max(12, int(17 * sc)), "bold")
+        f_small = ("Monospace", -max(10, int(13 * sc)))
+
+        active_item = self.filtered_tracks[self.selected_idx] if self.filtered_tracks else None
         bp = self._get_blueprint(active_item) if active_item else None
         accent = bp["accent"] if bp else ACCENT_DEFAULT
 
         # === HEADER ===
-        hdr_y = pad + int(34 * sc)
+        hdr_y = pad + int(38 * sc)
         c.create_text(
-            pad, pad + int(12 * sc),
+            pad, pad + int(14 * sc),
             text="AIM // CONSTRUCTIVIST MEDIA DECK",
             fill=FG_WHITE, font=f_title, anchor="w",
         )
@@ -668,65 +824,69 @@ class AimDeck:
         _, out_label = self._audio_device_args()
         v_filter_tag = "4K/HD ONLY" if self.videos_only else "ALL MEDIA"
         telemetry = (
-            f"OUT: {out_label}   |   VOL: {self.volume:3d}%   |   "
-            f"SYNC: {self.audio_delay * 1000:+4.0f}ms   |   "
-            f"SHUFFLE: {'ON ' if self.shuffle else 'OFF'}   |   "
-            f"LOOP: {self.loop_mode:<3}   |   VIEW: {v_filter_tag}"
+            f"OUT: {out_label}  |  VOL: {self.volume:3d}%  |  "
+            f"SYNC: {self.audio_delay * 1000:+4.0f}ms  |  "
+            f"SHUFFLE: {'ON ' if self.shuffle else 'OFF'}  |  "
+            f"LOOP: {self.loop_mode:<3}  |  {v_filter_tag}"
         )
-        c.create_text(
-            w - pad, pad + int(12 * sc),
-            text=telemetry, fill=FG_DIM, font=f_meta, anchor="e",
-        )
+        c.create_text(w - pad, pad + int(14 * sc), text=telemetry, fill=FG_DIM, font=f_meta, anchor="e")
         c.create_line(pad, hdr_y, w - pad, hdr_y, fill=FG_WHITE, width=1)
 
         # === FOOTER ===
-        ftr_y = h - pad - int(36 * sc)
+        ftr_y = h - pad - int(38 * sc)
         c.create_line(pad, ftr_y, w - pad, ftr_y, fill=FG_GRID, width=1)
 
         keys_help = (
-            "[ENTER] PLAY (4K/AUDIO)   [A] NUR AUDIO   [SPACE] PAUSE   [↑/↓] NAV   "
-            "[9/0] VOL   [+/-] SYNC ±5ms   [O] AUSGANG   [S] SHUFFLE   [L] LOOP   "
-            "[V] NUR VIDEOS   [/] SUCHE   [R] RESCAN   [X] STOP   [Q] QUIT"
+            "[ENTER] PLAY   [ESC/BS] AUS VIDEO ZUR LISTE   [A] NUR AUDIO   [↑/↓] NAV   "
+            "[9/0] VOL   [+/-] SYNC   [O] OUT   [S] SHUFFLE   [V] 4K-FILTER   [U] USB-IMPORT   [Q] DESKTOP"
         )
-        c.create_text(
-            pad, ftr_y + int(18 * sc),
-            text=keys_help, fill=FG_DIM, font=f_small, anchor="w",
-        )
+        c.create_text(pad, ftr_y + int(19 * sc), text=keys_help, fill=FG_DIM, font=f_small, anchor="w")
 
         # === SPLIT GRID ===
-        split_x = int(w * 0.60)
-        top_y = hdr_y + int(16 * sc)
-        bot_y = ftr_y - int(14 * sc)
+        split_x = int(w * 0.58)
+        top_y = hdr_y + int(18 * sc)
+        bot_y = ftr_y - int(16 * sc)
         c.create_line(split_x, top_y, split_x, bot_y, fill=FG_GRID, width=1)
 
-        # --- LINKS: TRACK MATRIX ---
+        # --- LINKS: ZENTRIERTES TRACK-KARUSSELL ---
         list_x0 = pad
-        list_x1 = split_x - int(20 * sc)
+        list_x1 = split_x - int(28 * sc)
         cur_y = top_y
+
+        total_t = len(self.filtered_tracks)
+        pos_label = f"{self.selected_idx + 1:02d} / {total_t:02d}" if total_t else "00 / 00"
+        c.create_text(
+            list_x0, cur_y + int(10 * sc),
+            text=f"TRACK MATRIX [{pos_label}]",
+            fill=FG_DIM, font=f_small, anchor="w",
+        )
+        cur_y += int(28 * sc)
 
         if self.filter_active or self.filter_query:
             cursor = "_" if self.filter_active else ""
             f_col = accent if self.filter_active else FG_WHITE
-            c.create_rectangle(list_x0, cur_y, list_x1, cur_y + int(30 * sc), fill=BG_PANEL, outline=f_col)
+            c.create_rectangle(list_x0, cur_y, list_x1, cur_y + int(32 * sc), fill=BG_PANEL, outline=f_col)
             c.create_text(
-                list_x0 + int(10 * sc), cur_y + int(15 * sc),
-                text=f"FILTER > {self.filter_query}{cursor}",
+                list_x0 + int(10 * sc), cur_y + int(16 * sc),
+                text=f"FILTER: {self.filter_query}{cursor}",
                 fill=f_col, font=f_row_b, anchor="w",
             )
-            cur_y += int(40 * sc)
+            cur_y += int(42 * sc)
 
-        row_h = int(34 * sc)
-        max_rows = max(1, (bot_y - cur_y) // row_h)
+        row_h = max(28, int(42 * sc))
+        avail_h = max(row_h * 4, bot_y - cur_y - int(18 * sc))
+        # Maximal 10 großzügige Slots -> bleibt auf jedem 4K-TV garantiert im sichtbaren Feld
+        max_rows = min(10, max(4, avail_h // row_h))
 
-        if self.selected_idx < self.scroll_top:
-            self.scroll_top = self.selected_idx
-        elif self.selected_idx >= self.scroll_top + max_rows:
-            self.scroll_top = self.selected_idx - max_rows + 1
+        # Zentriertes Karussell-Scrolling: Cursor bleibt in der Mitte, Liste gleitet sofort mit
+        half = max_rows // 2
+        max_top = max(0, total_t - max_rows)
+        self.scroll_top = max(0, min(max_top, self.selected_idx - half))
 
         if not self.filtered_tracks:
             c.create_text(
                 list_x0 + int(10 * sc), cur_y + int(24 * sc),
-                text="KEINE TRACKS GEFUNDEN ([R] RESCAN ODER [ESC] FILTER LÖSCHEN)",
+                text="KEINE TRACKS GEFUNDEN ([R] RESCAN ODER [V] FILTER WECHSELN)",
                 fill=FG_DIM, font=f_row, anchor="w",
             )
         else:
@@ -734,29 +894,25 @@ class AimDeck:
             for rel_i, item in enumerate(visible):
                 abs_i = self.scroll_top + rel_i
                 ry0 = cur_y + rel_i * row_h
-                ry1 = ry0 + row_h - int(3 * sc)
+                ry1 = ry0 + row_h - int(4 * sc)
                 is_sel = abs_i == self.selected_idx
                 is_playing = (self.play_mode != "IDLE") and (item.stem == self.playing_stem)
 
                 if is_sel:
                     c.create_rectangle(list_x0, ry0, list_x1, ry1, fill=BG_SEL, outline=FG_WHITE, width=1)
-                    c.create_rectangle(list_x0, ry0, list_x0 + int(5 * sc), ry1, fill=accent, outline="")
+                    c.create_rectangle(list_x0, ry0, list_x0 + int(6 * sc), ry1, fill=accent, outline="")
                 elif is_playing:
                     c.create_rectangle(list_x0, ry0, list_x1, ry1, fill=BG_PANEL, outline=accent, width=1)
 
-                # Badge ([4K], [HD], [AUD])
                 bx0 = list_x0 + int(14 * sc)
-                bx1 = bx0 + int(46 * sc)
+                bx1 = bx0 + int(48 * sc)
                 b_fill = FG_WHITE if item.badge == "4K" else (BG_PANEL if item.badge == "AUD" else FG_DIM)
                 b_fg = BG_MAIN if item.badge in ("4K", "HD") else FG_DIM
-                c.create_rectangle(bx0, ry0 + int(5 * sc), bx1, ry1 - int(5 * sc), fill=b_fill, outline=FG_DIM)
-                c.create_text(
-                    (bx0 + bx1) // 2, (ry0 + ry1) // 2,
-                    text=item.badge, fill=b_fg, font=f_small,
-                )
+                c.create_rectangle(bx0, ry0 + int(6 * sc), bx1, ry1 - int(6 * sc), fill=b_fill, outline=FG_DIM)
+                c.create_text((bx0 + bx1) // 2, (ry0 + ry1) // 2, text=item.badge, fill=b_fg, font=f_small)
 
                 play_marker = "▶ " if is_playing else f"{abs_i + 1:02d}  "
-                max_chars = max(24, int((list_x1 - bx1 - int(90 * sc)) / max(7.0, 7.6 * sc)))
+                max_chars = max(22, int((list_x1 - bx1 - int(80 * sc)) / max(8.0, 10.2 * sc)))
                 title = item.stem if len(item.stem) <= max_chars else item.stem[: max_chars - 2] + ".."
                 t_color = accent if is_playing else (FG_WHITE if is_sel else "#C5C9D1")
                 c.create_text(
@@ -766,17 +922,23 @@ class AimDeck:
                 )
 
                 if item.npz_path:
-                    c.create_text(
-                        list_x1 - int(10 * sc), (ry0 + ry1) // 2,
-                        text="DNA", fill=FG_DIM, font=f_small, anchor="e",
-                    )
+                    c.create_text(list_x1 - int(10 * sc), (ry0 + ry1) // 2, text="DNA", fill=FG_DIM, font=f_small, anchor="e")
+
+            # Optischer Scrollbalken rechts neben der Liste
+            if total_t > max_rows:
+                sb_x = list_x1 + int(10 * sc)
+                sb_y0 = cur_y
+                sb_h = max_rows * row_h - int(4 * sc)
+                c.create_line(sb_x, sb_y0, sb_x, sb_y0 + sb_h, fill=FG_GRID, width=2)
+                thumb_h = max(int(18 * sc), int(sb_h * (max_rows / total_t)))
+                thumb_y = sb_y0 + int((sb_h - thumb_h) * (self.scroll_top / max(1, max_top)))
+                c.create_rectangle(sb_x - 2, thumb_y, sb_x + 3, thumb_y + thumb_h, fill=accent, outline="")
 
         # --- RECHTS: BLUEPRINT & LIVE AUDIO TELEMETRIE ---
         rx0 = split_x + int(24 * sc)
         rx1 = w - pad
         rw = max(100, rx1 - rx0)
 
-        # Wenn gerade Audio läuft, zeige das laufende Stück im Telemetrie-Panel, sonst die Auswahl
         panel_item = active_item
         if self.play_mode == "AUDIO" and self.playing_stem:
             found = next((t for t in self.all_tracks if t.stem == self.playing_stem), None)
@@ -788,10 +950,7 @@ class AimDeck:
             p_acc = pbp["accent"]
 
             c.create_text(rx0, top_y + int(10 * sc), text="TRACK TELEMETRY //", fill=FG_DIM, font=f_small, anchor="w")
-            c.create_text(
-                rx0, top_y + int(34 * sc),
-                text=panel_item.stem[:42], fill=FG_WHITE, font=f_row_b, anchor="w",
-            )
+            c.create_text(rx0, top_y + int(36 * sc), text=panel_item.stem[:40], fill=FG_WHITE, font=f_row_b, anchor="w")
 
             dur_val = self.duration if (self.play_mode == "AUDIO" and self.duration > 0) else pbp["duration"]
             dur_str = self._fmt_time(dur_val) if dur_val > 0 else "--:--"
@@ -799,20 +958,17 @@ class AimDeck:
                 f"MASTER: {panel_item.badge}   |   DURATION: {dur_str}   |   "
                 f"SCENES: {pbp['scenes'] or '-'}   |   DNA: {pbp['accent_name']}"
             )
-            c.create_text(rx0, top_y + int(58 * sc), text=mode_info, fill=FG_DIM, font=f_small, anchor="w")
+            c.create_text(rx0, top_y + int(62 * sc), text=mode_info, fill=FG_DIM, font=f_small, anchor="w")
 
-            # 96-Balken Konstruktivistischer Architektur-Barcode
-            wf_y0 = top_y + int(88 * sc)
-            wf_y1 = wf_y0 + int(170 * sc)
+            wf_y0 = top_y + int(90 * sc)
+            wf_y1 = wf_y0 + int(155 * sc)
             wf_mid = (wf_y0 + wf_y1) // 2
             c.create_rectangle(rx0, wf_y0, rx1, wf_y1, fill=BG_PANEL, outline=FG_GRID)
             c.create_line(rx0, wf_mid, rx1, wf_mid, fill=FG_GRID, width=1)
 
             bars_sub = pbp["bars_sub"]
             bars_gl = pbp["bars_glitch"]
-            has_bars = float(np.max(bars_sub)) > 0.01
-
-            if has_bars:
+            if float(self.np.max(bars_sub)) > 0.01:
                 step_w = rw / 96.0
                 half_h = (wf_y1 - wf_y0) * 0.44
                 for b_i in range(96):
@@ -820,20 +976,18 @@ class AimDeck:
                     bw = max(1.0, step_w * 0.62)
                     sh = float(bars_sub[b_i]) * half_h
                     gh = float(bars_gl[b_i]) * half_h
-                    # Oben: Mikro-Glitch Spitzen | Unten: Sub-Bass Fundament
                     c.create_rectangle(bx, wf_mid - gh, bx + bw, wf_mid, fill=FG_WHITE, outline="")
                     c.create_rectangle(bx, wf_mid, bx + bw, wf_mid + sh, fill=FG_DIM, outline="")
             else:
                 c.create_text(
                     (rx0 + rx1) // 2, wf_mid,
-                    text="[NOCH KEIN .NPZ SCAN IM CACHE - AUDIO DIREKT ABSPIELBAR]",
+                    text="[NOCH KEIN .NPZ IM CACHE - AUDIO DIREKT SPIELBAR]",
                     fill=FG_DIM, font=f_small,
                 )
 
-            # Live Playhead & Konstruktivistisches Oszilloskop im Audio-Modus
-            osc_y0 = wf_y1 + int(22 * sc)
-            osc_y1 = bot_y - int(36 * sc)
-            if osc_y1 - osc_y0 > int(80 * sc):
+            osc_y0 = wf_y1 + int(20 * sc)
+            osc_y1 = bot_y - int(34 * sc)
+            if osc_y1 - osc_y0 > int(70 * sc):
                 c.create_rectangle(rx0, osc_y0, rx1, osc_y1, fill=BG_MAIN, outline=FG_GRID)
                 cx = (rx0 + rx1) // 2
                 cy = (osc_y0 + osc_y1) // 2
@@ -841,12 +995,10 @@ class AimDeck:
                 c.create_line(cx, osc_y0, cx, osc_y1, fill=FG_GRID)
 
                 if self.play_mode == "AUDIO" and panel_item.stem == self.playing_stem:
-                    prog = (self.time_pos / dur_val) if dur_val > 0 else 0.0
-                    prog = max(0.0, min(1.0, prog))
+                    prog = max(0.0, min(1.0, (self.time_pos / dur_val) if dur_val > 0 else 0.0))
                     px = rx0 + prog * rw
                     c.create_line(px, wf_y0, px, wf_y1, fill=p_acc, width=2)
 
-                    # Live-Geometrie aus 15-Hz Blueprint-Kurven oder präziser Puls
                     sub_v, kick_v, gl_v = 0.25, 0.0, 0.1
                     if pbp["sub_curve"] is not None:
                         idx_15 = min(len(pbp["sub_curve"]) - 1, max(0, int(self.time_pos * 15.0)))
@@ -854,7 +1006,7 @@ class AimDeck:
                         kick_v = float(pbp["kick_curve"][idx_15])
                         gl_v = float(pbp["glitch_curve"][idx_15])
 
-                    max_r = min(rw, osc_y1 - osc_y0) * 0.38
+                    max_r = min(rw, osc_y1 - osc_y0) * 0.36
                     for ring in range(1, 5):
                         rr = max_r * (ring / 4.0) * (0.65 + 0.45 * sub_v + 0.15 * kick_v)
                         col = p_acc if (ring == 4 and gl_v > 0.65) else FG_WHITE
@@ -871,16 +1023,16 @@ class AimDeck:
                     )
                 else:
                     hint = (
-                        "[ENTER] STARTET 4K ZERO-COPY VIDEO"
+                        "[ENTER] STARTET 4K VIDEO  |  IM VIDEO: [ESC] ZURÜCK ZUR LISTE"
                         if panel_item.video_path
-                        else "[ENTER] STARTET DIREKTE AUDIO-WIEDERGABE"
+                        else "[ENTER] STARTET AUDIO  |  4K-RENDER LÄUFT AUTOMATISCH IM HINTERGRUND"
                     )
-                    c.create_text(cx, cy, text=hint, fill=FG_DIM, font=f_meta)
+                    c.create_text(cx, cy, text=hint, fill=FG_DIM, font=f_small)
 
         c.create_text(rx0, bot_y - int(10 * sc), text=f"STATUS: {self.status_msg}", fill=FG_DIM, font=f_small, anchor="w")
 
     def quit_deck(self) -> None:
-        self.stop_playback()
+        self.stop_playback(focus_deck=False)
         self._save_settings()
         self.root.destroy()
 

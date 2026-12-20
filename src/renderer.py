@@ -253,10 +253,9 @@ def render_track(
         ctx.release()
 
     print()
-    if ret != 0 and tmp_path.exists(): tmp_path.unlink()
-    if tmp_path.exists():
-        tmp_path.unlink()
-    raise RuntimeError(f"FFmpeg beendete sich mit Fehlercode {ret}")
+    if ret != 0:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"FFmpeg beendete sich mit Fehlercode {ret}")
 
     tmp_path.replace(out_path)
     total_dt = time.perf_counter() - t0
