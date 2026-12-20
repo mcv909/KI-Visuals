@@ -175,6 +175,20 @@ def main() -> None:
             f"{LAUNCH_SH} desktop",
             "process-stop",
         ),
+        (
+         "AIM-Render-Plus10.desktop",
+         "AIM Render +10",
+         "Gibt die nächsten 10 Tracks zum 4K-Rendern frei",
+         f"{PY_BIN} {TOOLS / 'batch.py'} add 10 --toast",
+         "system-run",
+        ),
+        (
+         "AIM-Render-Stop.desktop",
+         "AIM Render Stop",
+         "Stoppt den aktuellen Render-Batch und setzt das Kontingent auf 0",
+         f"{PY_BIN} {TOOLS / 'batch.py'} stop --toast",
+         "media-playback-stop",
+        ),
     ]
     for fname, title, comment, cmd, icon in shortcuts:
         target = desktop / fname
@@ -191,7 +205,7 @@ def main() -> None:
         )
         target.chmod(0o755)
     enable_pcmanfm_quick_exec()
-    print(f"[OK] 3 Desktop-Icons in {desktop} + tools/launch.sh eingerichtet.")
+    print(f"[OK] 5 Desktop-Icons in {desktop} + tools/launch.sh eingerichtet.")
 
     # 4. Bluetooth-Headset-Profil deaktivieren
     wp_dir = Path.home() / ".config" / "wireplumber" / "wireplumber.conf.d"
@@ -200,10 +214,14 @@ def main() -> None:
     subprocess.run(["systemctl", "--user", "restart", "wireplumber", "obex"], check=False)
     print("[OK] Bluetooth-Audio/Headset-Profil deaktiviert (HID-Tastatur & OBEX aktiv).")
 
-    # 5. Dienste aktivieren & Status prüfen
+    # 5. Dienste aktivieren, frisch durchstarten & Status prüfen
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(
-        ["systemctl", "--user", "enable", "--now", "aim-worker.service", "aim-deck.service"],
+        ["systemctl", "--user", "enable", "aim-worker.service", "aim-deck.service"],
+        check=True,
+    )
+    subprocess.run(
+        ["systemctl", "--user", "restart", "aim-worker.service", "aim-deck.service"],
         check=True,
     )
     time.sleep(2.5)

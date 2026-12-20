@@ -14,6 +14,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from batch import add_priority, add_quota, read_summary, stop_all
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERS = ROOT / "renders"
@@ -221,6 +222,8 @@ class AimDeck:
         self.paused: bool = False
         self.last_ipc_sync: float = 0.0
         self.status_msg: str = "READY"
+        self.worker_summary: str = read_summary()
+        self.last_summary_poll: float = 0.0
 
         self.root = tk.Tk()
         self.root.title("AIM // DECK")
@@ -595,7 +598,12 @@ class AimDeck:
             self._draw()
 
     def _on_key(self, event) -> None:
+        was_asleep = ASLEEP_FLAG.exists()
         touch_activity(self.env, wake_tv=True)
+        if was_asleep:
+            self.status_msg = "TV AUFGEWECKT"
+            self._draw()
+            return
         key = event.keysym
         ch = event.char
 
@@ -707,6 +715,31 @@ class AimDeck:
             self.status_msg = f"AUDIO-AUSGANG -> {lbl}"
             if self.play_mode == "AUDIO":
                 self.start_selected(force_audio_only=True)
+        elif ch == "b":
+            q = add_quota(10)
+            self.worker_summary = read_summary()
+            self.status_msg = f"BATCH +10 GESTARTET ({q} TRACKS FREIGEGEBEN)"
+        elif ch == "B":
+            stop_all()
+            self.worker_summary = read_summary()
+            self.status_msg = "RENDER-BATCH GESTOPPT (KONTINGENT = 0)"
+        elif ch == "1" and n > 0:
+            chosen = self.filtered_tracks[self.selected_idx]
+            if chosen.video_path is not None:
+                self.status_msg = f"SCHON ALS {chosen.badge} VORHANDEN: {chosen.stem[:26]}"
+            else:
+                q = add_priority(chosen.stem)
+                self.worker_summary = read_summary()
+                self.status_msg = f"TRACK EINGEREIHT ({q} AKTIV): {chosen.stem[:28]}"
+        elif ch == "z":
+            ASLEEP_FLAG.touch()
+            subprocess.Popen(
+                ["wlopm", "--off", "*"],
+                env=self.env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.status_msg = "TV STANDBY AKTIV (BELIEBIGE TASTE WECKT AUF)"        
         elif ch == "u":
             self.import_usb_tracks()
         elif ch == "/":
@@ -773,6 +806,9 @@ class AimDeck:
                     self.time_pos += 0.04
         else:
             # Prüfe im Leerlauf alle 10s, ob der Worker im Hintergrund ein neues 4K-Video fertiggestellt hat
+            if now - self.last_summary_poll > 2.0:
+                self.last_summary_poll = now
+                self.worker_summary = read_summary()
             if now - self.last_auto_scan > 10.0:
                 self.last_auto_scan = now
                 cur_vids = self._count_finished_videos()
@@ -837,8 +873,8 @@ class AimDeck:
         c.create_line(pad, ftr_y, w - pad, ftr_y, fill=FG_GRID, width=1)
 
         keys_help = (
-            "[ENTER] PLAY   [ESC/BS] AUS VIDEO ZUR LISTE   [A] NUR AUDIO   [↑/↓] NAV   "
-            "[9/0] VOL   [+/-] SYNC   [O] OUT   [S] SHUFFLE   [V] 4K-FILTER   [U] USB-IMPORT   [Q] DESKTOP"
+            "[ENTER] PLAY  [ESC] LISTE  [B] RENDER +10  [SHIFT+B] RENDER STOP  [1] TRACK RENDERN  "
+            "[Z] TV-SLEEP  [9/0] VOL  [+/-] SYNC  [V] 4K-FILTER  [U] USB  [Q] DESKTOP"
         )
         c.create_text(pad, ftr_y + int(19 * sc), text=keys_help, fill=FG_DIM, font=f_small, anchor="w")
 
@@ -986,7 +1022,7 @@ class AimDeck:
                 )
 
             osc_y0 = wf_y1 + int(20 * sc)
-            osc_y1 = bot_y - int(34 * sc)
+            osc_y1 = bot_y - int(54 * sc)
             if osc_y1 - osc_y0 > int(70 * sc):
                 c.create_rectangle(rx0, osc_y0, rx1, osc_y1, fill=BG_MAIN, outline=FG_GRID)
                 cx = (rx0 + rx1) // 2
@@ -1029,6 +1065,7 @@ class AimDeck:
                     )
                     c.create_text(cx, cy, text=hint, fill=FG_DIM, font=f_small)
 
+        c.create_text(rx0, bot_y - int(30 * sc), text=self.worker_summary, fill=accent, font=f_small, anchor="w")
         c.create_text(rx0, bot_y - int(10 * sc), text=f"STATUS: {self.status_msg}", fill=FG_DIM, font=f_small, anchor="w")
 
     def quit_deck(self) -> None:
