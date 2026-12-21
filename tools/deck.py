@@ -1075,13 +1075,6 @@ class AimDeck:
                         text=f"{state_lbl} // {self._fmt_time(self.time_pos)} / {dur_str}",
                         fill=p_acc, font=f_row_b, anchor="w",
                     )
-                else:
-                    hint = (
-                        "[ENTER] STARTET 4K VIDEO  |  IM VIDEO: [ESC] ZURÜCK ZUR LISTE"
-                        if panel_item.video_path
-                        else "[ENTER] STARTET AUDIO  |  4K-RENDER LÄUFT AUTOMATISCH IM HINTERGRUND"
-                    )
-                    c.create_text(cx, cy, text=hint, fill=FG_DIM, font=f_small)
 
         c.create_text(rx0, bot_y - int(30 * sc), text=self.worker_summary, fill=accent, font=f_small, anchor="w")
         c.create_text(rx0, bot_y - int(10 * sc), text=f"STATUS: {self.status_msg}", fill=FG_DIM, font=f_small, anchor="w")
