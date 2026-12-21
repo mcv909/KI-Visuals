@@ -14,6 +14,7 @@ from pathlib import Path
 import hailo_platform as hp
 import numpy as np
 from scipy import cluster, ndimage, signal
+from telemetry import emit_log, update_telemetry
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "cache"
@@ -111,6 +112,13 @@ def run_hailo_embeddings(data: dict) -> tuple[np.ndarray, np.ndarray]:
                 np.copyto(in_buf, np.clip(tile * 255.0, 0, 255).astype(np.uint8))
                 configured.run([bindings], 5000)
                 probs[i] = out_buf.ravel()[:1000]
+                if i % 60 == 0 or i == n_win - 1:
+                    update_telemetry(
+                        stage="HAILO_NPU",
+                        track=str(data.get("track_name", "")),
+                        pct=100.0 * (i + 1) / max(1, n_win),
+                        detail=f"Hailo-10H resnet_v1_50 [{i + 1}/{n_win} tiles @ 224x224x3]",
+                    )
 
                 if i == 0 and float(np.sum(probs[0])) < 0.1:
                     raise RuntimeError("Hailo-10H lieferte leeren Output-Buffer.")
@@ -120,17 +128,18 @@ def run_hailo_embeddings(data: dict) -> tuple[np.ndarray, np.ndarray]:
 
     logits = np.log(np.clip(probs, 1e-7, 1.0))
     logits -= np.mean(logits, axis=1, keepdims=True)
+    top4_logits = np.sort(logits, axis=1)[:, -4:][:, ::-1].astype(np.float16)
     norms = np.linalg.norm(logits, axis=1, keepdims=True) + 1e-7
-    return (logits / norms).astype(np.float32), starts
+    return (logits / norms).astype(np.float32), starts, top4_logits
 
 
 def choreograph_track(npz_path: Path, force: bool = False) -> Path:
     choreo_path = CACHE / f"{npz_path.stem}.choreo.npz"
     json_path = CACHE / f"{npz_path.stem}.director.json"
-
+    
     if choreo_path.exists() and not force:
         with np.load(choreo_path, allow_pickle=False) as existing:
-            if "variant" in existing and "track_seed" in existing and "accent_rgb" in existing:
+            if "variant" in existing and "track_seed" in existing and "accent_rgb" in existing and "svd_6d" in existing:
                 print(f"[CACHE] Choreografie vorhanden: {choreo_path.name} (--force zum Neuberechnen)")
                 return choreo_path
         print(f"[UPGRADE] Erweitere Choreografie um Track-DNA & Sub-Varianten: {choreo_path.name}")
@@ -158,8 +167,10 @@ def choreograph_track(npz_path: Path, force: bool = False) -> Path:
     accent_rgb = np.array(accent_tuple, dtype=np.float32)
 
     print(f"[1/3] Starte Hailo-10H Strukturanalyse für: {npz_path.stem} (Akzent: {accent_name})")
-    emb, starts = run_hailo_embeddings(data)
+    emit_log(f"hailo10h: load resnet_v1_50_h10.hef -> {npz_path.stem[:30]}")
+    emb, starts, top4_logits = run_hailo_embeddings(data)
     n_win = len(starts)
+    emit_log(f"hailo10h: {n_win} tensors inferred -> svd(k=6) + kmeans2(k=4)")
 
     print("[2/3] Berechne Szenenwechsel, 12 Sub-Varianten & Transienten-Quantisierung...")
     k_half = min(8, max(2, n_win // 8))
@@ -316,7 +327,12 @@ def choreograph_track(npz_path: Path, force: bool = False) -> Path:
         glitch_step=glitch_step,
         phase=phase,
         invert_strobe=invert_strobe,
+        win_hop=np.int32(WIN_HOP),
+        top4_logits=top4_logits,
+        svd_6d=proj.astype(np.float16),
+        novelty_w=novelty_w.astype(np.float16),
     )
+    emit_log(f"solver: {n_segs} regimes quantized | dna={accent_name}")
 
     report = {
         "track": npz_path.stem,
@@ -354,6 +370,7 @@ def main() -> None:
 
     for f in npz_files:
         choreograph_track(f, force=args.force)
+        if "variant" in existing and "track_seed" in existing and "accent_rgb" in existing and "svd_6d" in existing:
 
 
 if __name__ == "__main__":

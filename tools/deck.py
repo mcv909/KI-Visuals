@@ -17,6 +17,8 @@ from pathlib import Path
 from batch import add_priority, add_quota, read_summary, stop_all
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+from telemetry import read_telemetry
 RENDERS = ROOT / "renders"
 INBOX = ROOT / "music" / "inbox"
 LIBRARY = ROOT / "music" / "library"
@@ -224,6 +226,8 @@ class AimDeck:
         self.status_msg: str = "READY"
         self.worker_summary: str = read_summary()
         self.last_summary_poll: float = 0.0
+        self.live_telem: dict = read_telemetry()
+        self.last_telem_poll: float = 0.0
 
         self.root = tk.Tk()
         self.root.title("AIM // DECK")
@@ -806,6 +810,9 @@ class AimDeck:
                     self.time_pos += 0.04
         else:
             # Prüfe im Leerlauf alle 10s, ob der Worker im Hintergrund ein neues 4K-Video fertiggestellt hat
+            if not ASLEEP_FLAG.exists() and (now - self.last_telem_poll >= 0.35):
+                self.last_telem_poll = now
+                self.live_telem = read_telemetry()
             if now - self.last_summary_poll > 2.0:
                 self.last_summary_poll = now
                 self.worker_summary = read_summary()
@@ -819,6 +826,8 @@ class AimDeck:
             self._draw()
 
         interval = 40 if self.play_mode == "AUDIO" else 220
+        is_computing = self.live_telem.get("stage") not in (None, "IDLE")
+        interval = 40 if self.play_mode == "AUDIO" else (320 if is_computing else 500)
         self.root.after(interval, self._tick)
 
     @staticmethod
@@ -1025,12 +1034,12 @@ class AimDeck:
             osc_y1 = bot_y - int(54 * sc)
             if osc_y1 - osc_y0 > int(70 * sc):
                 c.create_rectangle(rx0, osc_y0, rx1, osc_y1, fill=BG_MAIN, outline=FG_GRID)
-                cx = (rx0 + rx1) // 2
-                cy = (osc_y0 + osc_y1) // 2
-                c.create_line(rx0, cy, rx1, cy, fill=FG_GRID)
-                c.create_line(cx, osc_y0, cx, osc_y1, fill=FG_GRID)
-
                 if self.play_mode == "AUDIO" and panel_item.stem == self.playing_stem:
+                    cx = (rx0 + rx1) // 2
+                    cy = (osc_y0 + osc_y1) // 2
+                    c.create_line(rx0, cy, rx1, cy, fill=FG_GRID)
+                    c.create_line(cx, osc_y0, cx, osc_y1, fill=FG_GRID)
+
                     prog = max(0.0, min(1.0, (self.time_pos / dur_val) if dur_val > 0 else 0.0))
                     px = rx0 + prog * rw
                     c.create_line(px, wf_y0, px, wf_y1, fill=p_acc, width=2)
@@ -1058,6 +1067,15 @@ class AimDeck:
                         fill=p_acc, font=f_row_b, anchor="w",
                     )
                 else:
+                    self._draw_compute_console(c, rx0, osc_y0, rx1, osc_y1, sc, panel_item, p_acc)
+
+                    state_lbl = "PAUSED" if self.paused else "PLAYING AUDIO"
+                    c.create_text(
+                        rx0 + int(12 * sc), osc_y0 + int(16 * sc),
+                        text=f"{state_lbl} // {self._fmt_time(self.time_pos)} / {dur_str}",
+                        fill=p_acc, font=f_row_b, anchor="w",
+                    )
+                else:
                     hint = (
                         "[ENTER] STARTET 4K VIDEO  |  IM VIDEO: [ESC] ZURÜCK ZUR LISTE"
                         if panel_item.video_path
@@ -1067,6 +1085,141 @@ class AimDeck:
 
         c.create_text(rx0, bot_y - int(30 * sc), text=self.worker_summary, fill=accent, font=f_small, anchor="w")
         c.create_text(rx0, bot_y - int(10 * sc), text=f"STATUS: {self.status_msg}", fill=FG_DIM, font=f_small, anchor="w")
+
+    def _draw_compute_console(
+        self, c, x0: int, y0: int, x1: int, y1: int, sc: float, panel_item: TrackItem, accent: str
+    ) -> None:
+        pad_x = int(14 * sc)
+        rw = max(120, x1 - x0 - 2 * pad_x)
+        f_con = ("Monospace", -max(10, int(13 * sc)))
+        f_con_b = ("Monospace", -max(10, int(13 * sc)), "bold")
+        lh = max(14, int(18.5 * sc))
+        max_cols = max(46, int(rw / max(6.4, 8.1 * sc)))
+
+        t = self.live_telem or {}
+        stage = str(t.get("stage", "IDLE"))
+        logs: list[str] = list(t.get("logs", []))
+        is_active = stage not in ("", "IDLE")
+
+        # Dezenter Status-Streifen links am Kastenrand
+        bar_col = "#B8FF1A" if is_active else FG_GRID
+        c.create_rectangle(x0, y0, x0 + max(2, int(4 * sc)), y1, fill=bar_col, outline="")
+
+        tx = x0 + pad_x
+        ty = y0 + int(12 * sc)
+        max_y = y1 - int(10 * sc)
+
+        def put(text: str, color: str = FG_DIM, bold: bool = False) -> None:
+            nonlocal ty
+            if ty + lh * 0.6 > max_y:
+                return
+            c.create_text(
+                tx, ty,
+                text=text[:max_cols],
+                fill=color,
+                font=f_con_b if bold else f_con,
+                anchor="nw",
+            )
+            ty += lh
+
+        if not is_active:
+            hint = (
+                "[ENTER] STARTET 4K ZERO-COPY VIDEO  |  [ESC] ZURÜCK ZUR LISTE"
+                if panel_item.video_path
+                else "[ENTER] STARTET AUDIO  |  [B] GIBT NÄCHSTE 10 TRACKS ZUM 4K-RENDER FREI"
+            )
+            put(hint, FG_WHITE, bold=True)
+            ty += int(4 * sc)
+            put("── PIPELINE & SILICON TELEMETRY (IDLE / /dev/shm) ──────────────────────", FG_GRID)
+            put(f"NPU : Hailo-10H (PCIe Gen3 8.0 GT/s) :: resnet_v1_50_h10.hef [STANDBY]", FG_DIM)
+            put(f"GPU : VideoCore VII EGL/GLES 3.1     :: procrastinatus.glsl (12 regimes)", FG_DIM)
+            put(f"MEM : tmpfs /dev/shm zero-SSD bus    :: SoC temp = {t.get('temp_c', '--')}°C", FG_DIM)
+            if logs:
+                ty += int(6 * sc)
+                put("── LETZTE PIPELINE-EREIGNISSE ──────────────────────────────────────────", FG_GRID)
+                rem_slots = max(1, int((max_y - ty) // lh))
+                for entry in logs[-rem_slots:]:
+                    put(f"> {entry}", FG_DIM)
+            return
+
+        # === AKTIVER COMPUTE- & LINUX-PROGRESS-MODUS ===
+        trk = str(t.get("track", ""))
+        pct = float(t.get("pct", 0.0))
+        temp_c = t.get("temp_c", "--")
+
+        put(f"COMPUTE PIPELINE [{stage}] // {trk}", FG_WHITE, bold=True)
+
+        bar_w = min(28, max(14, max_cols - 48))
+        filled = max(0, min(bar_w, int(round((pct / 100.0) * bar_w))))
+        bar_str = "#" * filled + "." * (bar_w - filled)
+
+        if "frame" in t and stage.endswith("_MASTER"):
+            put(
+                f"[{bar_str}] {pct:5.1f}% | {t.get('done', 0)}/{t.get('total', 0)}f | "
+                f"{t.get('rfps', 0.0):.2f}fps | ETA {t.get('eta_min', 0.0):.1f}m",
+                "#B8FF1A",
+                bold=True,
+            )
+            put(
+                f"PIPE: v3d_egl({t.get('res', '4K')}) -> libx265(crf={t.get('crf', 19)}) | "
+                f"t={t.get('t_sec', 0.0):.2f}s (sample={int(t.get('frame', 0)) * 735}) | {temp_c}°C",
+                FG_DIM,
+            )
+            ty += int(4 * sc)
+
+            env = t.get("env", {})
+            s16 = t.get("spec16", [])
+            put("── [01] DSP DUAL-STFT & TRANSIENT MATRIX ───────────────────────────────", accent, bold=True)
+            put(
+                f"FFT_32  : [{t.get('spark', '')}]  rms={env.get('rms', 0):.3f}  cent={env.get('cent', 0):.3f}",
+                FG_WHITE,
+            )
+            if len(s16) == 16:
+                r1 = " ".join(f"{v:0.2f}" for v in s16[:8])
+                r2 = " ".join(f"{v:0.2f}" for v in s16[8:])
+                put(f"B[00..07]: {r1}   |   B[08..15]: {r2}", FG_DIM)
+            put(
+                f"ENV/DIFF: sub={env.get('sub', 0):.3f}  mid={env.get('mid', 0):.3f}  "
+                f"d_kick={env.get('kick', 0):.3f}  d_glitch={env.get('glitch', 0):.3f}  "
+                f"ahead(+2s)={env.get('ahead', 0):.3f}",
+                FG_DIM,
+            )
+            ty += int(3 * sc)
+
+            npu = t.get("npu", {})
+            logits_s = "  ".join(f"{v:+0.3f}" for v in npu.get("logits", [])) or "n/a"
+            svd_s = " ".join(f"{v:+0.2f}" for v in npu.get("svd", [])) or "n/a"
+            put(
+                f"── [02] HAILO-10H RESNET-50 LOGITS -> 6D SVD (win={npu.get('win', 0)}) ──────────────────",
+                accent,
+                bold=True,
+            )
+            put(f"LOGIT[4]: [ {logits_s} ]   cos_novelty(4s)={npu.get('nov', 0):.3f}", FG_WHITE)
+            put(f"SVD[1..6]: [ {svd_s} ]", FG_DIM)
+            ty += int(3 * sc)
+
+            glsl = t.get("glsl", {})
+            w_str = ", ".join(f"{v:0.2f}" for v in glsl.get("weights", []))
+            put("── [03] REGIME SOLVER -> V3D GLSL UNIFORMS ─────────────────────────────", accent, bold=True)
+            put(f"u_scene : [{w_str}] -> {glsl.get('regime', '')}", FG_WHITE)
+            put(
+                f"UNIFORMS: cplx={glsl.get('cplx', 0):.2f}  asym={glsl.get('asym', 0):.3f}  "
+                f"fb={glsl.get('fb', 0):.3f}  b_step={glsl.get('b_step', 0)}  "
+                f"g_step={glsl.get('g_step', 0)}  inv={glsl.get('inv', 0)}",
+                FG_DIM,
+            )
+            ty += int(4 * sc)
+        else:
+            # Vorbereitungs-Phasen (Audio-Scan & Hailo-10H NPU-Inferenz)
+            put(f"[{bar_str}] {pct:5.1f}% | {t.get('detail', '')} | {temp_c}°C", "#B8FF1A", bold=True)
+            ty += int(6 * sc)
+
+        # Unterer Teil des Kastens: Echtzeit-Linux-Logstream aus /dev/shm
+        put("── [04] PIPELINE STREAM (/dev/shm ringbuffer) ──────────────────────────", FG_GRID)
+        rem_slots = max(1, int((max_y - ty) // lh))
+        for entry in logs[-rem_slots:]:
+            col = FG_WHITE if entry == logs[-1] else FG_DIM
+            put(f"> {entry}", col)
 
     def quit_deck(self) -> None:
         self.stop_playback(focus_deck=False)

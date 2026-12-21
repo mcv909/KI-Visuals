@@ -10,6 +10,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
+import sys
 
 from batch import (
      clear_cancel,
@@ -20,6 +21,8 @@ from batch import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+from telemetry import emit_log, update_telemetry
 INBOX = ROOT / "music" / "inbox"
 LIBRARY = ROOT / "music" / "library"
 RENDERS = ROOT / "renders"
@@ -154,6 +157,8 @@ def run_single_render(track: Path, res_key: str, active_tickets: int, total_open
                 proc.wait()
                 cleanup_corrupt_renders()
                 clear_cancel()
+                emit_log("worker: render batch stopped by user (quota=0)")
+                update_telemetry(stage="IDLE", detail="Batch manuell gestoppt.")
                 write_status("BATCH GESTOPPT", "Laufender Render sauber abgebrochen (Kontingent = 0).")
                 print("[WORKER] Render-Batch manuell gestoppt.", flush=True)
                 return False
@@ -237,6 +242,7 @@ def main() -> None:
                     f"BATCH BEREIT ({active_tickets} freigegeben | {len(pending)} offen)",
                     f"Wartet auf Ende der Wiedergabe -> {target.name[:36]}",
                 )
+                update_telemetry(stage="IDLE", detail=f"Bereit ({open_info})")
                 time.sleep(3.0)
                 continue
 

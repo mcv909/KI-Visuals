@@ -19,6 +19,7 @@ import numpy as np
 
 from choreographer import SCENE_NAMES, choreograph_track
 from deconstructor import INBOX, LIBRARY, analyze_track, find_tracks
+from telemetry import emit_log, update_telemetry
 
 ROOT = Path(__file__).resolve().parent.parent
 SHADERS = ROOT / "shaders"
@@ -39,6 +40,7 @@ RESOLUTIONS = {
     "1080p": (1920, 1080),
     "4k": (3840, 2160),
 }
+SPARK_CHARS = "._-=+*#%@"
 
 
 def set_u(prog: moderngl.Program, name: str, value) -> None:
@@ -180,6 +182,16 @@ def render_track(
     glitch_step = choreo_data["glitch_step"]
     phase = choreo_data["phase"]
     invert = choreo_data["invert_strobe"]
+    rms = audio_data["rms"]
+    spec_raw = audio_data["spec_128"]
+    win_hop = int(choreo_data.get("win_hop", 30))
+    top4_logits = choreo_data.get("top4_logits")
+    svd_6d = choreo_data.get("svd_6d")
+    novelty_w = choreo_data.get("novelty_w")
+
+    emit_log(f"v3d_egl: {width}x{height}@{fps} -> libx265(crf={crf}) pipe opened")
+    last_telem_t = 0.0
+    last_logged_scene = -1
 
     warmup_start = max(0, start_frame - 30)
     t0 = time.perf_counter()
@@ -227,6 +239,85 @@ def render_track(
                 proc.stdin.write(raw_rgb)
 
                 done = f - start_frame + 1
+                cur_sc = int(scene_id[f])
+                cur_var = int(variant[f])
+                w_idx = f // max(1, win_hop)
+                nov_val = (
+                    float(novelty_w[min(len(novelty_w) - 1, w_idx)])
+                    if novelty_w is not None and len(novelty_w) > 0
+                    else 0.0
+                )
+                if cur_sc != last_logged_scene:
+                    emit_log(f"cut @{f / fps:6.2f}s -> {SCENE_NAMES[cur_sc]}#v{cur_var} (d_cos={nov_val:.3f})")
+                    last_logged_scene = cur_sc
+
+                now_t = time.perf_counter()
+                if (now_t - last_telem_t >= 0.33) or (done == n_render):
+                    last_telem_t = now_t
+                    el = now_t - t0
+                    cur_fps = done / max(el, 1e-3)
+                    eta_m = ((n_render - done) / max(cur_fps, 1e-3)) / 60.0
+
+                    s_row = spec_raw[f].astype(np.float32)
+                    s16 = np.mean(s_row.reshape(16, 8), axis=1)
+                    s32 = np.mean(s_row.reshape(32, 4), axis=1)
+                    spark = "".join(SPARK_CHARS[min(8, max(0, int(v * 8.99)))] for v in s32)
+
+                    t_logits = (
+                        [round(float(x), 3) for x in top4_logits[min(len(top4_logits) - 1, w_idx)]]
+                        if top4_logits is not None and len(top4_logits) > 0
+                        else []
+                    )
+                    t_svd = (
+                        [round(float(x), 3) for x in svd_6d[min(len(svd_6d) - 1, w_idx)]]
+                        if svd_6d is not None and len(svd_6d) > 0
+                        else []
+                    )
+
+                    update_telemetry(
+                        stage=f"{res_key.upper()}_MASTER",
+                        track=audio_path.name,
+                        pct=round(100.0 * done / n_render, 2),
+                        frame=int(f),
+                        done=int(done),
+                        total=int(n_render),
+                        t_sec=round(f / fps, 2),
+                        rfps=round(cur_fps, 2),
+                        eta_min=round(eta_m, 1),
+                        res=f"{width}x{height}",
+                        crf=int(crf),
+                        spark=spark,
+                        spec16=[round(float(x), 2) for x in s16],
+                        env={
+                            "rms": round(float(rms[f]), 3),
+                            "sub": round(float(sub[f]), 3),
+                            "low": round(float(low[f]), 3),
+                            "mid": round(float(mid[f]), 3),
+                            "air": round(float(high[f]), 3),
+                            "cent": round(float(centroid[f]), 3),
+                            "kick": round(float(kick[f]), 3),
+                            "glitch": round(float(glitch[f]), 3),
+                            "ahead": round(float(tension[f]), 3),
+                        },
+                        npu={
+                            "win": int(w_idx),
+                            "logits": t_logits,
+                            "svd": t_svd,
+                            "nov": round(nov_val, 3),
+                        },
+                        glsl={
+                            "regime": f"{SCENE_NAMES[cur_sc]}#v{cur_var}",
+                            "weights": [round(float(x), 2) for x in sw],
+                            "cplx": round(float(complexity[f]), 2),
+                            "asym": round(float(asymmetry[f]), 3),
+                            "fb": round(float(feedback[f]), 3),
+                            "seed": round(track_seed, 2),
+                            "b_step": int(beat_step[f]),
+                            "g_step": int(glitch_step[f]),
+                            "phase": round(float(phase[f]), 1),
+                            "inv": int(invert[f] > 0.5),
+                        },
+                    )
                 if done % 60 == 0 or done == n_render:
                     elapsed = time.perf_counter() - t0
                     rfps = done / max(elapsed, 1e-3)
@@ -267,6 +358,7 @@ def render_track(
         raise RuntimeError(f"FFmpeg beendete sich mit Fehlercode {ret}")
 
     tmp_path.replace(out_path)
+    emit_log(f"master: finished {out_path.name[:32]} ({out_path.stat().st_size / 1048576:.0f}MB)")
     total_dt = time.perf_counter() - t0
     size_mb = out_path.stat().st_size / 1048576
     print(f"[OK] Fertig in {total_dt:.1f}s ({size_mb:.1f} MB) -> {out_path}")

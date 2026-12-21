@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy import ndimage, signal
+from telemetry import emit_log, update_telemetry
 
 SR = 44100
 FPS = 60
@@ -70,6 +71,8 @@ def analyze_track(audio_path: Path, force: bool = False) -> Path:
 
     t0 = time.perf_counter()
     print(f"[1/4] Dekodiere Audio: {audio_path.name}")
+    emit_log(f"dsp: ffmpeg decode f32le mono @ {SR}Hz -> {audio_path.name[:32]}")
+    update_telemetry(stage="DSP_DECODE", track=audio_path.name, pct=8.0, detail="ffmpeg PCM f32le @ 44100Hz (hop=735)")
     y = decode_audio_mono(audio_path)
     n_frames = int(np.ceil(len(y) / HOP))
     padded_len = n_frames * HOP
@@ -78,6 +81,8 @@ def analyze_track(audio_path: Path, force: bool = False) -> Path:
 
     duration_sec = n_frames / FPS
     print(f"[2/4] Berechne Dual-STFT ({duration_sec:.1f}s -> {n_frames} Frames @ {FPS} FPS)...")
+    emit_log(f"dsp: dual-stft 4096/1024 ({n_frames} frames @ {FPS}fps)")
+    update_telemetry(stage="DSP_STFT", track=audio_path.name, pct=40.0, detail=f"Dual-STFT nperseg=4096/1024 ({n_frames}f)")
 
     # 1) Tiefen-STFT (4096 Samples ~ 10.8 Hz Auflösung für Plastikman-Subbässe)
     freqs_deep, _, z_deep = signal.stft(
@@ -111,6 +116,7 @@ def analyze_track(audio_path: Path, force: bool = False) -> Path:
 
     # 2) Transienten-STFT (1024 Samples ~ 23 ms für scharfe Autechre/Minimal-Klicks)
     print("[3/4] Extrahiere Mikro-Transienten & 2s-Lookahead-Spannung...")
+    update_telemetry(stage="DSP_FLUX", track=audio_path.name, pct=75.0, detail="Spectral Flux + 120f (+2.0s) Lookahead")
     freqs_fast, _, z_fast = signal.stft(
         y, fs=SR, window="hann", nperseg=1024, noverlap=1024 - HOP, boundary="zeros", padded=True
     )
@@ -163,6 +169,7 @@ def analyze_track(audio_path: Path, force: bool = False) -> Path:
         f"[OK] Fertig in {dt:.2f}s ({duration_sec / max(dt, 1e-3):.1f}x Echtzeit) | "
         f"Sub-Impulse: {sub_hits} | Mikro-Glitches: {glitch_hits} | Datei: {out_path.stat().st_size / 1048576:.1f} MB"
     )
+    emit_log(f"dsp: matrix saved ({dt:.1f}s | sub={sub_hits} | glitch={glitch_hits})")
     return out_path
 
 
