@@ -370,7 +370,6 @@ def main() -> None:
 
     for f in npz_files:
         choreograph_track(f, force=args.force)
-        if "variant" in existing and "track_seed" in existing and "accent_rgb" in existing and "svd_6d" in existing:
 
 
 if __name__ == "__main__":
