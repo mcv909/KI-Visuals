@@ -192,6 +192,10 @@ def render_track(
     emit_log(f"v3d_egl: {width}x{height}@{fps} -> libx265(crf={crf}) pipe opened")
     last_telem_t = 0.0
     last_logged_scene = -1
+    last_stream_log_t = time.perf_counter()
+    last_win_logged = -1
+    last_b_step = -1
+    last_g_step = -1
 
     warmup_start = max(0, start_frame - 30)
     t0 = time.perf_counter()
@@ -247,9 +251,48 @@ def render_track(
                     if novelty_w is not None and len(novelty_w) > 0
                     else 0.0
                 )
+                cur_b_step = int(beat_step[f])
+                cur_g_step = int(glitch_step[f])
+                now_log = time.perf_counter()
+
                 if cur_sc != last_logged_scene:
                     emit_log(f"cut @{f / fps:6.2f}s -> {SCENE_NAMES[cur_sc]}#v{cur_var} (d_cos={nov_val:.3f})")
                     last_logged_scene = cur_sc
+                    last_stream_log_t = now_log
+                elif invert[f] > 0.5 and (now_log - last_stream_log_t >= 1.0):
+                    emit_log(f"strobe @{f / fps:6.2f}s :: 2f polarity invert (d_kick={kick[f]:.2f})")
+                    last_stream_log_t = now_log
+                elif now_log - last_stream_log_t >= 3.0:
+                    el_s = max(now_log - t0, 1e-3)
+                    if w_idx != last_win_logged:
+                        svd0 = (
+                            float(svd_6d[min(len(svd_6d) - 1, w_idx)][0])
+                            if svd_6d is not None and len(svd_6d) > 0
+                            else 0.0
+                        )
+                        emit_log(
+                            f"npu_tile #{w_idx:04d} @{f / fps:6.2f}s :: "
+                            f"d_cos={nov_val:.3f} svd1={svd0:+.2f} asym={asymmetry[f]:.2f}"
+                        )
+                    elif cur_b_step > last_b_step:
+                        emit_log(
+                            f"dsp_kick #{cur_b_step:04d} @{f / fps:6.2f}s :: "
+                            f"sub={sub[f]:.2f} d_kick={kick[f]:.2f} fb={feedback[f]:.2f}"
+                        )
+                    elif cur_g_step > last_g_step:
+                        emit_log(
+                            f"dsp_shear #{cur_g_step:04d} @{f / fps:6.2f}s :: "
+                            f"d_glitch={glitch[f]:.2f} cplx={complexity[f]:.2f}"
+                        )
+                    else:
+                        emit_log(
+                            f"x265_pipe f={done}/{n_render} ({100.0 * done / n_render:.1f}%) :: "
+                            f"{done / el_s:.2f}fps ahead={tension[f]:.2f}"
+                        )
+                    last_stream_log_t = now_log
+                    last_win_logged = w_idx
+                    last_b_step = cur_b_step
+                    last_g_step = cur_g_step
 
                 now_t = time.perf_counter()
                 if (now_t - last_telem_t >= 0.33) or (done == n_render):

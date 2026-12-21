@@ -113,14 +113,37 @@ def read_summary() -> str:
     active_tickets = state["quota"] + len(state["priority"])
     temp = get_cpu_temp()
     detail = "STANDBY"
-    if STATUS_FILE.exists():
+
+    shm_dir = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path("/tmp")
+    telem_file = shm_dir / f"aim_telemetry_{os.getuid()}.json"
+    used_shm = False
+
+    if telem_file.exists():
+        try:
+            t = json.loads(telem_file.read_text(encoding="utf-8"))
+            stage = str(t.get("stage", "IDLE"))
+            if stage not in ("", "IDLE") and "frame" in t:
+                reg = str(t.get("glsl", {}).get("regime", ""))[:14]
+                detail = (
+                    f"[{t.get('done', 0):5d}/{t.get('total', 0)}] {t.get('pct', 0.0):5.1f}% | "
+                    f"{t.get('rfps', 0.0):4.2f}fps | ETA {t.get('eta_min', 0.0):5.1f}m | {reg}"
+                )
+                used_shm = True
+            elif stage not in ("", "IDLE"):
+                detail = str(t.get("detail", stage))[:56]
+                used_shm = True
+        except Exception:
+            pass
+
+    if not used_shm and STATUS_FILE.exists():
         try:
             lines = STATUS_FILE.read_text(encoding="utf-8").strip().splitlines()
             if len(lines) >= 2:
-                detail = lines[1].strip()
+                detail = lines[1].strip()[:56]
         except OSError:
             pass
-    return f"BATCH: {active_tickets} AKTIV  |  TEMP: {temp:4.1f}°C  |  {detail[:54]}"
+
+    return f"BATCH: {active_tickets} AKTIV  |  TEMP: {temp:4.1f}°C  |  {detail}"
 
 
 def show_toast(text: str, accent: str = "#B8FF1A") -> None:

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
 AIM // DECK - Konstruktivistischer 4K-Vollbild-Mediaplayer (Tastatursteuerung).
-Fixes: Wayland/labwc Post-Map Fullscreen, zentriertes 10-Slot-Karussell,
-doppelte ESC/Backspace-Rückkehr aus 4K-Videos, Boot-Display-Wait & USB-Import [U].
+Inkl. Live-/dev/shm-Compute-Konsole, dynamischem Blueprint-Reload & Batch-Steuerung.
 """
 import json
 import os
@@ -14,11 +13,15 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from batch import add_priority, add_quota, read_summary, stop_all
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
+for extra_path in (ROOT / "src", ROOT / "tools"):
+    if str(extra_path) not in sys.path:
+        sys.path.insert(0, str(extra_path))
+
+from batch import add_priority, add_quota, read_summary, stop_all
 from telemetry import read_telemetry
+
 RENDERS = ROOT / "renders"
 INBOX = ROOT / "music" / "inbox"
 LIBRARY = ROOT / "music" / "library"
@@ -88,7 +91,6 @@ HOMEPAGE quit
 
 
 def wait_for_display_env(timeout_sec: float = 25.0) -> dict[str, str]:
-    """Wartet beim Systemstart, bis Wayland und Xwayland bereitstehen."""
     runtime_dir = Path(f"/run/user/{os.getuid()}")
     deadline = time.time() + timeout_sec
 
@@ -224,6 +226,7 @@ class AimDeck:
         self.paused: bool = False
         self.last_ipc_sync: float = 0.0
         self.status_msg: str = "READY"
+
         self.worker_summary: str = read_summary()
         self.last_summary_poll: float = 0.0
         self.live_telem: dict = read_telemetry()
@@ -248,7 +251,6 @@ class AimDeck:
         self.root.bind("<F11>", lambda _e: self._enter_fullscreen())
         self.root.protocol("WM_DELETE_WINDOW", self.quit_deck)
 
-        # Erst Fenster mappen, danach Fullscreen anfordern -> verhindert labwc/Xwayland-Versatz
         self.root.update_idletasks()
         self.root.after(200, self._enter_fullscreen)
 
@@ -342,7 +344,6 @@ class AimDeck:
         self.status_msg = f"BIBLIOTHEK: {len(items)} TRACKS ({n_4k}x 4K MASTER)"
 
     def import_usb_tracks(self) -> None:
-        """Kopiert neue Audiodateien von angesteckten USB-Sticks direkt nach music/inbox."""
         user = os.environ.get("USER", "marc")
         mount_roots = [Path(f"/media/{user}"), Path(f"/run/media/{user}")]
         existing = set()
@@ -374,7 +375,7 @@ class AimDeck:
             self.status_msg = "USB GEPRÜFT: KEINE NEUEN AUDIO-TRACKS"
         else:
             self.rescan_library()
-            self.status_msg = f"USB-IMPORT: {copied} NEUE TRACK(S) IN INBOX KOPIERT (RENDER QUEUE AKTIV)"
+            self.status_msg = f"USB-IMPORT: {copied} NEUE TRACK(S) IN INBOX KOPIERT"
 
     def _apply_filter(self, preserve_stem: str = "") -> None:
         q = self.filter_query.strip().lower()
@@ -402,8 +403,20 @@ class AimDeck:
                 break
 
     def _get_blueprint(self, item: TrackItem) -> dict:
-        if item.stem in self.blueprint_cache:
-            return self.blueprint_cache[item.stem]
+        npz_file = item.npz_path or (CACHE / f"{item.stem}.npz")
+        json_file = item.json_path or (CACHE / f"{item.stem}.director.json")
+
+        cached = self.blueprint_cache.get(item.stem)
+        if cached is not None:
+            has_fresh_npz = (cached["duration"] == 0.0) and npz_file.exists()
+            has_fresh_json = (cached["scenes"] == 0) and json_file.exists()
+            if not has_fresh_npz and not has_fresh_json:
+                return cached
+
+        if npz_file.exists():
+            item.npz_path = npz_file
+        if json_file.exists():
+            item.json_path = json_file
 
         np = self.np
         info = {
@@ -418,9 +431,9 @@ class AimDeck:
             "glitch_curve": None,
         }
 
-        if item.json_path and item.json_path.exists():
+        if json_file.exists():
             try:
-                meta = json.loads(item.json_path.read_text(encoding="utf-8"))
+                meta = json.loads(json_file.read_text(encoding="utf-8"))
                 info["duration"] = float(meta.get("duration_sec", 0.0))
                 info["scenes"] = int(meta.get("total_scenes", 0))
                 acc_name = str(meta.get("accent", "SIGNAL_RED"))
@@ -429,9 +442,9 @@ class AimDeck:
             except Exception:
                 pass
 
-        if item.npz_path and item.npz_path.exists():
+        if npz_file.exists():
             try:
-                with np.load(item.npz_path, allow_pickle=False) as z:
+                with np.load(npz_file, allow_pickle=False) as z:
                     info["duration"] = float(z["duration_sec"])
                     sub = z["sub_pressure"].astype(np.float32)
                     kick = z["kick_gate"].astype(np.float32)
@@ -528,7 +541,6 @@ class AimDeck:
             playlist = pool[start_pos:] + pool[:start_pos]
 
         self.stop_playback(focus_deck=False)
-        # Verwaiste externe mpv-Prozesse beenden, damit kein alter Player den TV blockiert
         subprocess.run(["pkill", "-u", str(os.getuid()), "-x", "mpv"], check=False)
 
         self.active_playlist = playlist
@@ -608,11 +620,10 @@ class AimDeck:
             self.status_msg = "TV AUFGEWECKT"
             self._draw()
             return
+
         key = event.keysym
         ch = event.char
 
-        # 1) Falls Wayland den Tastaturfokus während eines 4K-Videos auf dem Deck belässt:
-        #    exakt identische Steuerung per IPC + sofortige Rückkehr ins Mediacenter bei ESC/Backspace!
         if self.play_mode == "VIDEO":
             if key in ("Escape", "BackSpace") or ch in ("b", "q", "x"):
                 self.stop_playback(focus_deck=True)
@@ -638,7 +649,6 @@ class AimDeck:
                 self._adjust_delay(-0.005)
             return
 
-        # 2) Textsuche im Mediacenter
         if self.filter_active:
             if key == "Escape":
                 self.filter_query = ""
@@ -655,7 +665,6 @@ class AimDeck:
             self._draw()
             return
 
-        # 3) Reguläre Navigation im Mediacenter
         n = len(self.filtered_tracks)
         if key in ("Up", "k") and n > 0:
             self.selected_idx = (self.selected_idx - 1) % n
@@ -743,7 +752,7 @@ class AimDeck:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            self.status_msg = "TV STANDBY AKTIV (BELIEBIGE TASTE WECKT AUF)"        
+            self.status_msg = "TV STANDBY AKTIV (BELIEBIGE TASTE WECKT AUF)"
         elif ch == "u":
             self.import_usb_tracks()
         elif ch == "/":
@@ -809,13 +818,15 @@ class AimDeck:
                 elif not self.paused:
                     self.time_pos += 0.04
         else:
-            # Prüfe im Leerlauf alle 10s, ob der Worker im Hintergrund ein neues 4K-Video fertiggestellt hat
             if not ASLEEP_FLAG.exists() and (now - self.last_telem_poll >= 0.35):
                 self.last_telem_poll = now
                 self.live_telem = read_telemetry()
-            if now - self.last_summary_poll > 2.0:
+
+            summary_interval = 1.0 if self.live_telem.get("stage") not in (None, "", "IDLE") else 2.5
+            if not ASLEEP_FLAG.exists() and (now - self.last_summary_poll >= summary_interval):
                 self.last_summary_poll = now
                 self.worker_summary = read_summary()
+
             if now - self.last_auto_scan > 10.0:
                 self.last_auto_scan = now
                 cur_vids = self._count_finished_videos()
@@ -825,8 +836,7 @@ class AimDeck:
         if self.play_mode != "VIDEO":
             self._draw()
 
-        interval = 40 if self.play_mode == "AUDIO" else 220
-        is_computing = self.live_telem.get("stage") not in (None, "IDLE")
+        is_computing = self.live_telem.get("stage") not in (None, "", "IDLE")
         interval = 40 if self.play_mode == "AUDIO" else (320 if is_computing else 500)
         self.root.after(interval, self._tick)
 
@@ -847,7 +857,6 @@ class AimDeck:
         sc = max(0.75, min(2.0, h / 1080.0))
         pad = int(36 * sc)
 
-        # Negative Schriftgrößen erzwingen exakte Pixelhöhen (unabhängig von falschen TV-EDID-DPI-Werten)
         f_title = ("Monospace", -max(14, int(22 * sc)), "bold")
         f_meta = ("Monospace", -max(11, int(15 * sc)))
         f_row = ("Monospace", -max(12, int(17 * sc)))
@@ -920,10 +929,8 @@ class AimDeck:
 
         row_h = max(28, int(42 * sc))
         avail_h = max(row_h * 4, bot_y - cur_y - int(18 * sc))
-        # Maximal 10 großzügige Slots -> bleibt auf jedem 4K-TV garantiert im sichtbaren Feld
         max_rows = min(10, max(4, avail_h // row_h))
 
-        # Zentriertes Karussell-Scrolling: Cursor bleibt in der Mitte, Liste gleitet sofort mit
         half = max_rows // 2
         max_top = max(0, total_t - max_rows)
         self.scroll_top = max(0, min(max_top, self.selected_idx - half))
@@ -966,10 +973,9 @@ class AimDeck:
                     fill=t_color, font=f_row_b if (is_sel or is_playing) else f_row, anchor="w",
                 )
 
-                if item.npz_path:
+                if item.npz_path or (CACHE / f"{item.stem}.npz").exists():
                     c.create_text(list_x1 - int(10 * sc), (ry0 + ry1) // 2, text="DNA", fill=FG_DIM, font=f_small, anchor="e")
 
-            # Optischer Scrollbalken rechts neben der Liste
             if total_t > max_rows:
                 sb_x = list_x1 + int(10 * sc)
                 sb_y0 = cur_y
@@ -979,7 +985,7 @@ class AimDeck:
                 thumb_y = sb_y0 + int((sb_h - thumb_h) * (self.scroll_top / max(1, max_top)))
                 c.create_rectangle(sb_x - 2, thumb_y, sb_x + 3, thumb_y + thumb_h, fill=accent, outline="")
 
-        # --- RECHTS: BLUEPRINT & LIVE AUDIO TELEMETRIE ---
+        # --- RECHTS: BLUEPRINT & LIVE COMPUTE KONSOLE ---
         rx0 = split_x + int(24 * sc)
         rx1 = w - pad
         rw = max(100, rx1 - rx0)
@@ -1034,6 +1040,7 @@ class AimDeck:
             osc_y1 = bot_y - int(54 * sc)
             if osc_y1 - osc_y0 > int(70 * sc):
                 c.create_rectangle(rx0, osc_y0, rx1, osc_y1, fill=BG_MAIN, outline=FG_GRID)
+
                 if self.play_mode == "AUDIO" and panel_item.stem == self.playing_stem:
                     cx = (rx0 + rx1) // 2
                     cy = (osc_y0 + osc_y1) // 2
@@ -1069,13 +1076,6 @@ class AimDeck:
                 else:
                     self._draw_compute_console(c, rx0, osc_y0, rx1, osc_y1, sc, panel_item, p_acc)
 
-                    state_lbl = "PAUSED" if self.paused else "PLAYING AUDIO"
-                    c.create_text(
-                        rx0 + int(12 * sc), osc_y0 + int(16 * sc),
-                        text=f"{state_lbl} // {self._fmt_time(self.time_pos)} / {dur_str}",
-                        fill=p_acc, font=f_row_b, anchor="w",
-                    )
-
         c.create_text(rx0, bot_y - int(30 * sc), text=self.worker_summary, fill=accent, font=f_small, anchor="w")
         c.create_text(rx0, bot_y - int(10 * sc), text=f"STATUS: {self.status_msg}", fill=FG_DIM, font=f_small, anchor="w")
 
@@ -1094,7 +1094,6 @@ class AimDeck:
         logs: list[str] = list(t.get("logs", []))
         is_active = stage not in ("", "IDLE")
 
-        # Dezenter Status-Streifen links am Kastenrand
         bar_col = "#B8FF1A" if is_active else FG_GRID
         c.create_rectangle(x0, y0, x0 + max(2, int(4 * sc)), y1, fill=bar_col, outline="")
 
@@ -1123,19 +1122,18 @@ class AimDeck:
             )
             put(hint, FG_WHITE, bold=True)
             ty += int(4 * sc)
-            put("── PIPELINE & SILICON TELEMETRY (IDLE / /dev/shm) ──────────────────────", FG_GRID)
-            put(f"NPU : Hailo-10H (PCIe Gen3 8.0 GT/s) :: resnet_v1_50_h10.hef [STANDBY]", FG_DIM)
-            put(f"GPU : VideoCore VII EGL/GLES 3.1     :: procrastinatus.glsl (12 regimes)", FG_DIM)
+            put("── PIPELINE & SILICON TELEMETRY (IDLE / /dev/shm) ──────────────────────", FG_DIM)
+            put("NPU : Hailo-10H (PCIe Gen3 8.0 GT/s) :: resnet_v1_50_h10.hef [STANDBY]", FG_DIM)
+            put("GPU : VideoCore VII EGL/GLES 3.1     :: procrastinatus.glsl (12 regimes)", FG_DIM)
             put(f"MEM : tmpfs /dev/shm zero-SSD bus    :: SoC temp = {t.get('temp_c', '--')}°C", FG_DIM)
             if logs:
                 ty += int(6 * sc)
-                put("── LETZTE PIPELINE-EREIGNISSE ──────────────────────────────────────────", FG_GRID)
+                put("── LETZTE PIPELINE-EREIGNISSE ──────────────────────────────────────────", FG_DIM)
                 rem_slots = max(1, int((max_y - ty) // lh))
                 for entry in logs[-rem_slots:]:
                     put(f"> {entry}", FG_DIM)
             return
 
-        # === AKTIVER COMPUTE- & LINUX-PROGRESS-MODUS ===
         trk = str(t.get("track", ""))
         pct = float(t.get("pct", 0.0))
         temp_c = t.get("temp_c", "--")
@@ -1203,12 +1201,10 @@ class AimDeck:
             )
             ty += int(4 * sc)
         else:
-            # Vorbereitungs-Phasen (Audio-Scan & Hailo-10H NPU-Inferenz)
             put(f"[{bar_str}] {pct:5.1f}% | {t.get('detail', '')} | {temp_c}°C", "#B8FF1A", bold=True)
             ty += int(6 * sc)
 
-        # Unterer Teil des Kastens: Echtzeit-Linux-Logstream aus /dev/shm
-        put("── [04] PIPELINE STREAM (/dev/shm ringbuffer) ──────────────────────────", FG_GRID)
+        put("── [04] PIPELINE STREAM (/dev/shm ringbuffer) ──────────────────────────", FG_DIM, bold=True)
         rem_slots = max(1, int((max_y - ty) // lh))
         for entry in logs[-rem_slots:]:
             col = FG_WHITE if entry == logs[-1] else FG_DIM
