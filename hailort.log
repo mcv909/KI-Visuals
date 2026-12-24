@@ -136,3 +136,123 @@
 [2026-12-21 13:05:22.065] [333778] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
 [2026-12-21 13:05:22.147] [333778] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
 [2026-12-21 13:05:22.147] [333778] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 17:37:12.790] [375840] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-21 17:37:12.830] [375840] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-21 17:37:13.065] [375840] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 17:37:13.065] [375840] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 17:37:13.147] [375840] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 17:37:13.147] [375840] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 20:14:53.694] [399579] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-21 20:14:53.722] [399579] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-21 20:14:53.953] [399579] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 20:14:53.953] [399579] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 20:14:54.035] [399579] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 20:14:54.035] [399579] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 23:05:18.886] [425519] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-21 23:05:18.921] [425519] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-21 23:05:19.254] [425519] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 23:05:19.254] [425519] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 23:05:19.336] [425519] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-21 23:05:19.336] [425519] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 03:32:43.748] [462528] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 03:32:43.774] [462528] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 03:32:44.123] [462528] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 03:32:44.123] [462528] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 03:32:44.204] [462528] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 03:32:44.204] [462528] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 06:28:48.684] [483837] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 06:28:48.715] [483837] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 06:28:49.037] [483837] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 06:28:49.037] [483837] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 06:28:49.119] [483837] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 06:28:49.119] [483837] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 08:08:11.446] [495932] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 08:08:11.470] [495932] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 08:08:11.720] [495932] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 08:08:11.720] [495932] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 08:08:11.801] [495932] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 08:08:11.801] [495932] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 10:46:09.116] [515066] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 10:46:09.140] [515066] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 10:46:09.429] [515066] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 10:46:09.429] [515066] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 10:46:09.511] [515066] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 10:46:09.511] [515066] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 12:27:08.300] [527310] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 12:27:08.323] [527310] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 12:27:08.517] [527310] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 12:27:08.517] [527310] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 12:27:08.599] [527310] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 12:27:08.599] [527310] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 15:32:34.362] [549743] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 15:32:34.397] [549743] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 15:32:34.588] [549743] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 15:32:34.588] [549743] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 15:32:34.669] [549743] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 15:32:34.669] [549743] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 17:57:47.432] [567454] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-22 17:57:47.455] [567454] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-22 17:57:47.620] [567454] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 17:57:47.620] [567454] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 17:57:47.702] [567454] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-22 17:57:47.702] [567454] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 02:03:52.968] [1968] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 02:03:53.003] [1968] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 02:03:54.782] [1968] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 02:03:54.782] [1968] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 02:03:54.864] [1968] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 02:03:54.864] [1968] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 03:39:21.713] [13580] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 03:39:21.747] [13580] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 03:39:21.830] [13580] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 03:39:21.830] [13580] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 03:39:21.911] [13580] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 03:39:21.911] [13580] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 04:51:22.902] [22341] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 04:51:22.930] [22341] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 04:51:23.012] [22341] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 04:51:23.012] [22341] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 04:51:23.093] [22341] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 04:51:23.093] [22341] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 07:05:31.620] [38698] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 07:05:31.646] [38698] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 07:05:34.346] [38698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 07:05:34.346] [38698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 07:05:34.428] [38698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 07:05:34.428] [38698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 09:38:00.964] [57187] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 09:38:00.987] [57187] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 09:38:01.334] [57187] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 09:38:01.334] [57187] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 09:38:01.415] [57187] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 09:38:01.415] [57187] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 11:38:21.184] [71819] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 11:38:21.224] [71819] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 11:38:21.406] [71819] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 11:38:21.406] [71819] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 11:38:21.488] [71819] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 11:38:21.488] [71819] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 14:18:49.616] [91364] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 14:18:49.643] [91364] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 14:18:49.981] [91364] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 14:18:49.981] [91364] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 14:18:50.063] [91364] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 14:18:50.063] [91364] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 15:59:07.287] [103802] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 15:59:07.313] [103802] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 15:59:07.516] [103802] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 15:59:07.516] [103802] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 15:59:07.598] [103802] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 15:59:07.598] [103802] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 21:46:57.375] [179698] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-23 21:46:57.398] [179698] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-23 21:46:59.630] [179698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 21:46:59.630] [179698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 21:46:59.711] [179698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-23 21:46:59.711] [179698] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-24 00:54:46.790] [202549] [HailoRT] [info] [vdevice.cpp:227] [create] Creating vdevice with params: device_count: 1, scheduling_algorithm: ROUND_ROBIN, multi_process_service: false
+[2026-12-24 00:54:46.814] [202549] [HailoRT] [info] [device.cpp:53] [Device] OS Version: Linux 6.18.50+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64
+[2026-12-24 00:54:47.154] [202549] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-24 00:54:47.154] [202549] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-24 00:54:47.235] [202549] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50
+[2026-12-24 00:54:47.235] [202549] [HailoRT] [info] [hef.cpp:1963] [get_network_group_and_network_name] No name was given. Addressing all networks of default network_group: resnet_v1_50

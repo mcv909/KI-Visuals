@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """
-AIM // RENDER BATCH CONTROLLER
-Steuert das Render-Kontingent (z.B. +10 Tracks, Einzeltrack-Priorität, Stopp)
-für Desktop-Icons, AIM // DECK und SSH inkl. kurzem OSD-Toast auf dem Desktop.
+AIM // RENDER BATCH CONTROLLER (STYLE- & ALBUM-AWARE)
+Verwaltet Render-Kontingente (+10 Tracks, Einzeltrack-Priorität, Stil 1/2 & Album-Fokus).
 """
 import argparse
 import fcntl
 import json
 import os
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from library import STYLE_LABELS, normalize_style
+
 CACHE = ROOT / "cache"
 QUOTA_FILE = CACHE / "render_quota.json"
 LOCK_FILE = CACHE / "render_quota.lock"
 STATUS_FILE = CACHE / "render_status.txt"
+SETTINGS_PATH = CACHE / "deck_settings.json"
 
 
 def get_cpu_temp() -> float:
@@ -25,17 +31,39 @@ def get_cpu_temp() -> float:
         return 0.0
 
 
+def _preferred_deck_style() -> str:
+    if SETTINGS_PATH.exists():
+        try:
+            s = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            return normalize_style(s.get("visual_style", "1"))
+        except Exception:
+            pass
+    return "1"
+
+
+def _normalize_prio_list(raw_list: list) -> list[dict]:
+    clean: list[dict] = []
+    for item in raw_list:
+        if isinstance(item, str) and item:
+            clean.append({"track": item, "style": "1"})
+        elif isinstance(item, dict) and item.get("track"):
+            clean.append({"track": str(item["track"]), "style": normalize_style(item.get("style", "1"))})
+    return clean
+
+
 def _with_lock(fn):
     CACHE.mkdir(parents=True, exist_ok=True)
     with LOCK_FILE.open("w", encoding="utf-8") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
-            state = {"quota": 0, "priority": [], "cancel": False}
+            state = {"quota": 0, "style": _preferred_deck_style(), "album": "", "priority": [], "cancel": False}
             if QUOTA_FILE.exists():
                 try:
                     loaded = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
                     state["quota"] = max(0, int(loaded.get("quota", 0)))
-                    state["priority"] = list(loaded.get("priority", []))
+                    state["style"] = normalize_style(loaded.get("style", state["style"]))
+                    state["album"] = str(loaded.get("album", ""))
+                    state["priority"] = _normalize_prio_list(list(loaded.get("priority", [])))
                     state["cancel"] = bool(loaded.get("cancel", False))
                 except Exception:
                     pass
@@ -52,39 +80,53 @@ def get_state() -> dict:
     return _with_lock(lambda s: (s, dict(s)))
 
 
-def add_quota(count: int = 10) -> int:
+def add_quota(count: int = 10, style: str | None = None, album: str | None = None) -> int:
+    chosen_style = normalize_style(style if style is not None else _preferred_deck_style())
+
     def _upd(s: dict):
         s["quota"] = max(0, s["quota"]) + max(1, count)
-        s["cancel"] = False
-        return s, s["quota"]
-
-    return _with_lock(_upd)
-
-
-def add_priority(stem: str) -> int:
-    def _upd(s: dict):
-        if stem and stem not in s["priority"]:
-            s["priority"].append(stem)
+        s["style"] = chosen_style
+        if album is not None:
+            s["album"] = album
         s["cancel"] = False
         return s, s["quota"] + len(s["priority"])
 
     return _with_lock(_upd)
 
 
-def consume_one(finished_stem: str | None = None) -> int:
+def add_priority(track_key: str, style: str = "1") -> int:
+    st = normalize_style(style)
+
     def _upd(s: dict):
-        if finished_stem and finished_stem in s["priority"]:
-            s["priority"].remove(finished_stem)
-        else:
-            s["quota"] = max(0, s["quota"] - 1)
+        entry = {"track": track_key, "style": st}
+        if track_key and entry not in s["priority"]:
+            s["priority"].append(entry)
+        s["cancel"] = False
         return s, s["quota"] + len(s["priority"])
 
     return _with_lock(_upd)
 
 
-def prune_priorities(valid_stems: set[str]) -> None:
+def consume_one(finished_track: str | None = None, finished_style: str | None = None) -> int:
+    st = normalize_style(finished_style) if finished_style else None
+
     def _upd(s: dict):
-        s["priority"] = [st for st in s["priority"] if st in valid_stems]
+        if finished_track:
+            for idx, item in enumerate(s["priority"]):
+                if item["track"] == finished_track and (st is None or item["style"] == st):
+                    s["priority"].pop(idx)
+                    return s, s["quota"] + len(s["priority"])
+        s["quota"] = max(0, s["quota"] - 1)
+        if s["quota"] == 0:
+            s["album"] = ""
+        return s, s["quota"] + len(s["priority"])
+
+    return _with_lock(_upd)
+
+
+def prune_priorities(valid_pairs: set[tuple[str, str]]) -> None:
+    def _upd(s: dict):
+        s["priority"] = [it for it in s["priority"] if (it["track"], it["style"]) in valid_pairs]
         return s, None
 
     _with_lock(_upd)
@@ -93,6 +135,7 @@ def prune_priorities(valid_stems: set[str]) -> None:
 def stop_all() -> None:
     def _upd(s: dict):
         s["quota"] = 0
+        s["album"] = ""
         s["priority"] = []
         s["cancel"] = True
         return s, None
@@ -111,6 +154,7 @@ def clear_cancel() -> None:
 def read_summary() -> str:
     state = get_state()
     active_tickets = state["quota"] + len(state["priority"])
+    st_lbl = STYLE_LABELS.get(state["style"], "(1)")
     temp = get_cpu_temp()
     detail = "STANDBY"
 
@@ -123,14 +167,14 @@ def read_summary() -> str:
             t = json.loads(telem_file.read_text(encoding="utf-8"))
             stage = str(t.get("stage", "IDLE"))
             if stage not in ("", "IDLE") and "frame" in t:
-                reg = str(t.get("glsl", {}).get("regime", ""))[:14]
+                reg = str(t.get("glsl", {}).get("regime", ""))[:13]
                 detail = (
                     f"[{t.get('done', 0):5d}/{t.get('total', 0)}] {t.get('pct', 0.0):5.1f}% | "
-                    f"{t.get('rfps', 0.0):4.2f}fps | ETA {t.get('eta_min', 0.0):5.1f}m | {reg}"
+                    f"{t.get('rfps', 0.0):4.2f}fps | ETA {t.get('eta_min', 0.0):4.1f}m | {reg}"
                 )
                 used_shm = True
             elif stage not in ("", "IDLE"):
-                detail = str(t.get("detail", stage))[:56]
+                detail = str(t.get("detail", stage))[:52]
                 used_shm = True
         except Exception:
             pass
@@ -139,11 +183,11 @@ def read_summary() -> str:
         try:
             lines = STATUS_FILE.read_text(encoding="utf-8").strip().splitlines()
             if len(lines) >= 2:
-                detail = lines[1].strip()[:56]
+                detail = lines[1].strip()[:52]
         except OSError:
             pass
 
-    return f"BATCH: {active_tickets} AKTIV  |  TEMP: {temp:4.1f}°C  |  {detail}"
+    return f"BATCH {st_lbl}: {active_tickets} AKTIV | {temp:4.1f}°C | {detail}"
 
 
 def show_toast(text: str, accent: str = "#B8FF1A") -> None:
@@ -159,14 +203,7 @@ def show_toast(text: str, accent: str = "#B8FF1A") -> None:
         root.configure(bg=accent)
         frame = tk.Frame(root, bg="#0B0C0E", padx=20, pady=12)
         frame.pack(padx=2, pady=2)
-        lbl = tk.Label(
-            frame,
-            text=text,
-            fg="#F2F4F8",
-            bg="#0B0C0E",
-            font=("Monospace", 13, "bold"),
-        )
-        lbl.pack()
+        tk.Label(frame, text=text, fg="#F2F4F8", bg="#0B0C0E", font=("Monospace", 13, "bold")).pack()
         root.geometry("+40+40")
         root.after(2400, root.destroy)
         root.mainloop()
@@ -177,13 +214,15 @@ def show_toast(text: str, accent: str = "#B8FF1A") -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="AIM Render-Kontingent Steuerung")
     parser.add_argument("action", choices=["add", "stop", "status"], help="Aktion")
-    parser.add_argument("count", nargs="?", type=int, default=10, help="Anzahl Tracks (Standard: 10)")
-    parser.add_argument("--toast", action="store_true", help="Kurzes Desktop-Banner anzeigen")
+    parser.add_argument("count", nargs="?", type=int, default=10, help="Anzahl Tracks")
+    parser.add_argument("--style", choices=["1", "2", "constructivist", "ibpv"], default=None)
+    parser.add_argument("--toast", action="store_true")
     args = parser.parse_args()
 
     if args.action == "add":
-        total = add_quota(args.count)
-        msg = f"AIM // RENDER +{args.count} FREIGEGEBEN (AKTIVE QUEUE: {total} TRACKS)"
+        st = normalize_style(args.style if args.style else _preferred_deck_style())
+        total = add_quota(args.count, style=st)
+        msg = f"AIM // RENDER +{args.count} [{STYLE_LABELS[st]}] (AKTIV: {total})"
         print(msg)
         if args.toast:
             show_toast(msg, accent="#B8FF1A")

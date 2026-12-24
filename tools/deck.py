@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
-AIM // DECK - Konstruktivistischer 4K-Vollbild-Mediaplayer (Tastatursteuerung).
-Inkl. Live-/dev/shm-Compute-Konsole, dynamischem Blueprint-Reload & Batch-Steuerung.
+AIM // DECK - Konstruktivistischer 4K-Vollbild-Mediaplayer.
+Inkl. flacher Album-Ordner-Navigation [F], Dual-Style (1) CONSTRUCT / (2) IBPV [M],
+4K60 Audio-Sync-Kalibrator [C], Live-/dev/shm-Compute-Konsole & USB-Ordner-Import [U].
 """
+import getpass
 import json
 import os
 import random
@@ -20,12 +22,22 @@ for extra_path in (ROOT / "src", ROOT / "tools"):
         sys.path.insert(0, str(extra_path))
 
 from batch import add_priority, add_quota, read_summary, stop_all
+from calibrator import ensure_calibrator_video
+from library import (
+    ALL_FOLDERS_KEY,
+    AUDIO_EXTS,
+    CACHE,
+    INBOX,
+    LIBRARY,
+    RENDERS,
+    ROOT_FOLDER_LABEL,
+    STYLE_CONSTRUCT,
+    STYLE_IBPV,
+    STYLE_LABELS,
+    iter_audio_entries,
+    normalize_style,
+)
 from telemetry import read_telemetry
-
-RENDERS = ROOT / "renders"
-INBOX = ROOT / "music" / "inbox"
-LIBRARY = ROOT / "music" / "library"
-CACHE = ROOT / "cache"
 
 SETTINGS_PATH = CACHE / "deck_settings.json"
 MPV_INPUT_CONF = CACHE / "mpv_deck_input.conf"
@@ -33,7 +45,6 @@ IPC_SOCK = Path(f"/tmp/aim_deck_mpv_{os.getuid()}.sock")
 ACTIVITY_FILE = Path(f"/tmp/aim_last_activity_{os.getuid()}")
 ASLEEP_FLAG = Path(f"/tmp/aim_tv_asleep_{os.getuid()}")
 
-AUDIO_EXTS = {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
 USB_KEYWORDS = ("codec", "uca222", "uca202", "pcm2902", "burr-brown", "usb")
 
 BG_MAIN = "#050505"
@@ -43,6 +54,7 @@ FG_WHITE = "#F2F4F8"
 FG_DIM = "#7A808A"
 FG_GRID = "#23262D"
 ACCENT_DEFAULT = "#FF2E12"
+ACCENT_IBPV = "#B8FF1A"
 
 ACCENT_HEX = {
     "SIGNAL_RED": "#FF2E12",
@@ -76,9 +88,9 @@ VOLUME_UP add volume 5 ; show-text "VOL: ${volume}%" 1200
 VOLUME_DOWN add volume -5 ; show-text "VOL: ${volume}%" 1200
 m cycle mute ; show-text "MUTE: ${mute}" 1200
 MUTE cycle mute ; show-text "MUTE: ${mute}" 1200
-+ add audio-delay 0.005 ; show-text "SYNC: ${audio-delay}" 1400
-= add audio-delay 0.005 ; show-text "SYNC: ${audio-delay}" 1400
-- add audio-delay -0.005 ; show-text "SYNC: ${audio-delay}" 1400
++ add audio-delay 0.005 ; show-text "SYNC DELAY: ${audio-delay}s  ([ESC] Speichern & Zurück)" 1800
+= add audio-delay 0.005 ; show-text "SYNC DELAY: ${audio-delay}s  ([ESC] Speichern & Zurück)" 1800
+- add audio-delay -0.005 ; show-text "SYNC DELAY: ${audio-delay}s  ([ESC] Speichern & Zurück)" 1800
 i show-text "${playlist-pos-1}/${playlist-count} // ${media-title}\\n${time-pos} / ${duration}   |   VOL: ${volume}%   |   SYNC: ${audio-delay}" 2500
 TAB show-text "${playlist-pos-1}/${playlist-count} // ${media-title}\\n${time-pos} / ${duration}   |   VOL: ${volume}%   |   SYNC: ${audio-delay}" 2500
 ESC quit
@@ -134,11 +146,42 @@ def touch_activity(env: dict[str, str], wake_tv: bool = True) -> None:
 @dataclass
 class TrackItem:
     stem: str
+    album: str
+    rel_key: str
     audio_path: Path | None
-    video_path: Path | None
-    badge: str
+    video_s1: Path | None
+    res_s1: str
+    video_s2: Path | None
+    res_s2: str
     npz_path: Path | None
     json_path: Path | None
+
+    def preferred_video(self, style: str) -> Path | None:
+        if style == STYLE_IBPV:
+            return self.video_s2 or self.video_s1
+        return self.video_s1 or self.video_s2
+
+    def has_style_video(self, style: str) -> bool:
+        return (self.video_s2 is not None) if style == STYLE_IBPV else (self.video_s1 is not None)
+
+    def badge_text(self) -> str:
+        if self.video_s1 and self.video_s2:
+            top = "4K" if "4K" in (self.res_s1, self.res_s2) else self.res_s1
+            return f"{top}:1+2"
+        if self.video_s1:
+            return f"{self.res_s1}:1"
+        if self.video_s2:
+            return f"{self.res_s2}:2"
+        return "AUD"
+
+
+@dataclass
+class FolderEntry:
+    key: str
+    title: str
+    total_tracks: int
+    count_s1: int
+    count_s2: int
 
 
 def list_mpv_audio_devices(env: dict[str, str]) -> list[tuple[str, str]]:
@@ -169,7 +212,7 @@ def resolve_auto_usb(devices: list[tuple[str, str]]) -> tuple[str | None, str]:
         for dev_id, desc in devices[1:]:
             combined = f"{dev_id} {desc}".lower()
             if dev_id.startswith(prefix) and any(k in combined for k in USB_KEYWORDS):
-                return dev_id, f"USB: {desc[:22]}"
+                return dev_id, f"USB: {desc[:20]}"
     return None, "DEFAULT (HDMI)"
 
 
@@ -205,6 +248,12 @@ class AimDeck:
         self.shuffle: bool = bool(self.settings.get("shuffle", False))
         self.loop_mode: str = str(self.settings.get("loop_mode", "ALL"))
         self.videos_only: bool = bool(self.settings.get("videos_only", False))
+        self.visual_style: str = normalize_style(self.settings.get("visual_style", STYLE_CONSTRUCT))
+        self.current_folder: str = str(self.settings.get("current_folder", ALL_FOLDERS_KEY))
+
+        self.folder_view: bool = False
+        self.folders: list[FolderEntry] = []
+        self.folder_idx: int = 0
 
         self.all_tracks: list[TrackItem] = []
         self.filtered_tracks: list[TrackItem] = []
@@ -219,6 +268,7 @@ class AimDeck:
 
         self.proc: subprocess.Popen | None = None
         self.play_mode: str = "IDLE"
+        self.calibrating: bool = False
         self.active_playlist: list[TrackItem] = []
         self.playing_stem: str = ""
         self.time_pos: float = 0.0
@@ -278,6 +328,8 @@ class AimDeck:
             "shuffle": self.shuffle,
             "loop_mode": self.loop_mode,
             "videos_only": self.videos_only,
+            "visual_style": self.visual_style,
+            "current_folder": self.current_folder,
             "audio_device": self.audio_devices[self.dev_index][0],
         }
         try:
@@ -290,18 +342,16 @@ class AimDeck:
             return 0
         return sum(
             1 for p in RENDERS.glob("*_FULL.mp4")
-            if not p.name.endswith(".part.mp4") and (time.time() - p.stat().st_mtime >= 5.0)
+            if p.name != "sync_calibrator_4k60.mp4"
+            and not p.name.endswith(".part.mp4")
+            and (time.time() - p.stat().st_mtime >= 5.0)
         )
 
     def rescan_library(self) -> None:
-        audio_map: dict[str, Path] = {}
-        for folder in (LIBRARY, INBOX):
-            if folder.exists():
-                for p in sorted(folder.iterdir()):
-                    if p.is_file() and p.suffix.lower() in AUDIO_EXTS:
-                        audio_map.setdefault(p.stem, p)
+        s1_map: dict[str, tuple[Path, str]] = {}
+        s2_map: dict[str, tuple[Path, str]] = {}
+        rank = {"4K": 3, "HD": 2, "720": 1}
 
-        video_map: dict[str, tuple[Path, str]] = {}
         if RENDERS.exists():
             for p in sorted(RENDERS.glob("*.mp4")):
                 if p.name.endswith(".part.mp4"):
@@ -309,47 +359,122 @@ class AimDeck:
                 if time.time() - p.stat().st_mtime < 5.0:
                     continue
                 for tag, badge in (("_4k60_FULL", "4K"), ("_1080p60_FULL", "HD"), ("_720p60_FULL", "720")):
-                    if p.stem.endswith(tag):
-                        base = p.stem[: -len(tag)]
-                        prev = video_map.get(base)
-                        rank = {"4K": 3, "HD": 2, "720": 1}
+                    ibpv_tag = f"_ibpv{tag}"
+                    if p.stem.endswith(ibpv_tag):
+                        base = p.stem[: -len(ibpv_tag)]
+                        prev = s2_map.get(base)
                         if prev is None or rank[badge] > rank[prev[1]]:
-                            video_map[base] = (p, badge)
+                            s2_map[base] = (p, badge)
+                        break
+                    elif p.stem.endswith(tag):
+                        base = p.stem[: -len(tag)]
+                        prev = s1_map.get(base)
+                        if prev is None or rank[badge] > rank[prev[1]]:
+                            s1_map[base] = (p, badge)
+                        break
 
-        all_stems = sorted(set(audio_map.keys()) | set(video_map.keys()), key=str.lower)
+        audio_entries = iter_audio_entries()
+        seen_stems: set[str] = set()
         items: list[TrackItem] = []
-        for stem in all_stems:
-            a_path = audio_map.get(stem)
-            v_info = video_map.get(stem)
-            v_path = v_info[0] if v_info else None
-            badge = v_info[1] if v_info else "AUD"
-            npz = CACHE / f"{stem}.npz"
-            js = CACHE / f"{stem}.director.json"
+
+        for a_path, album, rel_key in audio_entries:
+            seen_stems.add(a_path.stem)
+            v1 = s1_map.get(a_path.stem)
+            v2 = s2_map.get(a_path.stem)
+            npz = CACHE / f"{a_path.stem}.npz"
+            js = CACHE / f"{a_path.stem}.director.json"
             items.append(
                 TrackItem(
-                    stem=stem,
+                    stem=a_path.stem,
+                    album=album,
+                    rel_key=rel_key,
                     audio_path=a_path,
-                    video_path=v_path,
-                    badge=badge,
+                    video_s1=v1[0] if v1 else None,
+                    res_s1=v1[1] if v1 else "",
+                    video_s2=v2[0] if v2 else None,
+                    res_s2=v2[1] if v2 else "",
                     npz_path=npz if npz.exists() else None,
                     json_path=js if js.exists() else None,
                 )
             )
 
-        prev_stem = self.filtered_tracks[self.selected_idx].stem if self.filtered_tracks else ""
+        # Verwaiste Videos ohne Audiodatei unter Root einreihen
+        orphan_stems = sorted((set(s1_map.keys()) | set(s2_map.keys())) - seen_stems, key=str.lower)
+        for stem in orphan_stems:
+            v1 = s1_map.get(stem)
+            v2 = s2_map.get(stem)
+            npz = CACHE / f"{stem}.npz"
+            js = CACHE / f"{stem}.director.json"
+            items.append(
+                TrackItem(
+                    stem=stem,
+                    album="",
+                    rel_key=stem,
+                    audio_path=None,
+                    video_s1=v1[0] if v1 else None,
+                    res_s1=v1[1] if v1 else "",
+                    video_s2=v2[0] if v2 else None,
+                    res_s2=v2[1] if v2 else "",
+                    npz_path=npz if npz.exists() else None,
+                    json_path=js if js.exists() else None,
+                )
+            )
+
+        prev_key = self.filtered_tracks[self.selected_idx].rel_key if self.filtered_tracks else ""
         self.all_tracks = items
+        self._rebuild_folders()
         self.known_full_videos = self._count_finished_videos()
-        self._apply_filter(preserve_stem=prev_stem)
-        n_4k = sum(1 for t in items if t.badge == "4K")
-        self.status_msg = f"BIBLIOTHEK: {len(items)} TRACKS ({n_4k}x 4K MASTER)"
+        self._apply_filter(preserve_key=prev_key)
+        n_s1 = sum(1 for t in items if t.video_s1)
+        n_s2 = sum(1 for t in items if t.video_s2)
+        self.status_msg = f"BIBLIOTHEK: {len(items)} TRACKS (S1:{n_s1} | S2:{n_s2} | {max(0, len(self.folders) - 1)} ORDNER)"
+
+    def _rebuild_folders(self) -> None:
+        total_s1 = sum(1 for t in self.all_tracks if t.video_s1)
+        total_s2 = sum(1 for t in self.all_tracks if t.video_s2)
+        f_list: list[FolderEntry] = [
+            FolderEntry(ALL_FOLDERS_KEY, "ALLE TRACKS (GESAMTE BIBLIOTHEK)", len(self.all_tracks), total_s1, total_s2)
+        ]
+
+        root_tracks = [t for t in self.all_tracks if t.album == ""]
+        if root_tracks:
+            f_list.append(
+                FolderEntry(
+                    ROOT_FOLDER_LABEL,
+                    ROOT_FOLDER_LABEL,
+                    len(root_tracks),
+                    sum(1 for t in root_tracks if t.video_s1),
+                    sum(1 for t in root_tracks if t.video_s2),
+                )
+            )
+
+        album_names = sorted({t.album for t in self.all_tracks if t.album}, key=str.lower)
+        for alb in album_names:
+            sub = [t for t in self.all_tracks if t.album == alb]
+            f_list.append(
+                FolderEntry(
+                    alb,
+                    alb,
+                    len(sub),
+                    sum(1 for t in sub if t.video_s1),
+                    sum(1 for t in sub if t.video_s2),
+                )
+            )
+
+        self.folders = f_list
+        valid_keys = {f.key for f in f_list}
+        if self.current_folder not in valid_keys:
+            self.current_folder = ALL_FOLDERS_KEY
+        for idx, f_ent in enumerate(self.folders):
+            if f_ent.key == self.current_folder:
+                self.folder_idx = idx
+                break
 
     def import_usb_tracks(self) -> None:
-        user = os.environ.get("USER", "marc")
+        """Kopiert neue Audiodateien inkl. flachem Album-Ordnernamen vom USB-Stick nach music/inbox."""
+        user = os.environ.get("USER") or getpass.getuser() or Path.home().name
         mount_roots = [Path(f"/media/{user}"), Path(f"/run/media/{user}")]
-        existing = set()
-        for folder in (INBOX, LIBRARY):
-            if folder.exists():
-                existing.update(p.name.lower() for p in folder.iterdir() if p.is_file())
+        existing = {(alb.lower(), p.name.lower()) for p, alb, _ in iter_audio_entries()}
 
         INBOX.mkdir(parents=True, exist_ok=True)
         found_drives = 0
@@ -363,11 +488,17 @@ class AimDeck:
                     continue
                 found_drives += 1
                 for p in sorted(drive.rglob("*")):
-                    if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in AUDIO_EXTS:
-                        if p.name.lower() not in existing:
-                            shutil.copy2(p, INBOX / p.name)
-                            existing.add(p.name.lower())
-                            copied += 1
+                    if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in AUDIO_EXTS:
+                        continue
+                    rel = p.relative_to(drive)
+                    album = rel.parts[0] if len(rel.parts) > 1 else ""
+                    key = (album.lower(), p.name.lower())
+                    if key not in existing:
+                        target_dir = (INBOX / album) if album else INBOX
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(p, target_dir / p.name)
+                        existing.add(key)
+                        copied += 1
 
         if found_drives == 0:
             self.status_msg = "KEIN USB-STICK UNTER /media GEFUNDEN"
@@ -375,20 +506,26 @@ class AimDeck:
             self.status_msg = "USB GEPRÜFT: KEINE NEUEN AUDIO-TRACKS"
         else:
             self.rescan_library()
-            self.status_msg = f"USB-IMPORT: {copied} NEUE TRACK(S) IN INBOX KOPIERT"
+            self.status_msg = f"USB-IMPORT: {copied} NEUE TRACK(S) INKL. ORDNER IMPORTIERT"
 
-    def _apply_filter(self, preserve_stem: str = "") -> None:
-        q = self.filter_query.strip().lower()
+    def _apply_filter(self, preserve_key: str = "") -> None:
         res = self.all_tracks
-        if self.videos_only:
-            res = [t for t in res if t.video_path is not None]
-        if q:
-            res = [t for t in res if q in t.stem.lower()]
-        self.filtered_tracks = res
+        if self.current_folder == ROOT_FOLDER_LABEL:
+            res = [t for t in res if t.album == ""]
+        elif self.current_folder != ALL_FOLDERS_KEY:
+            res = [t for t in res if t.album == self.current_folder]
 
-        if preserve_stem:
+        if self.videos_only:
+            res = [t for t in res if (t.video_s1 is not None or t.video_s2 is not None)]
+
+        q = self.filter_query.strip().lower()
+        if q:
+            res = [t for t in res if q in t.stem.lower() or q in t.album.lower()]
+
+        self.filtered_tracks = res
+        if preserve_key:
             for idx, t in enumerate(self.filtered_tracks):
-                if t.stem == preserve_stem:
+                if t.rel_key == preserve_key or t.stem == preserve_key:
                     self.selected_idx = idx
                     return
         if self.selected_idx >= len(self.filtered_tracks):
@@ -493,7 +630,11 @@ class AimDeck:
 
     def stop_playback(self, focus_deck: bool = True) -> None:
         last_stem = self.playing_stem
+        was_calib = self.calibrating
         if self.proc is not None and self.proc.poll() is None:
+            dly = self._ipc_request(["get_property", "audio-delay"])
+            if isinstance(dly, (int, float)):
+                self.audio_delay = round(float(dly), 3)
             self._ipc_request(["quit"])
             try:
                 self.proc.wait(timeout=0.6)
@@ -502,10 +643,14 @@ class AimDeck:
         self.proc = None
         IPC_SOCK.unlink(missing_ok=True)
         self.play_mode = "IDLE"
+        self.calibrating = False
         self.playing_stem = ""
         self.paused = False
-        if last_stem:
+        self._save_settings()
+        if last_stem and not was_calib:
             self._select_stem(last_stem)
+        if was_calib:
+            self.status_msg = f"SYNC GESPEICHERT: {self.audio_delay * 1000:+.0f} ms"
         if focus_deck:
             self.root.lift()
             self.root.focus_force()
@@ -517,27 +662,84 @@ class AimDeck:
             if usb_id:
                 return [f"--audio-device={usb_id}"], usb_label
             return [], usb_label
-        return [f"--audio-device={dev_id}"], label[:24]
+        return [f"--audio-device={dev_id}"], label[:22]
+
+    def start_calibrator(self) -> None:
+        self.status_msg = "STARTE 4K60 SYNC-METRONOM (+/- = 5ms | ESC = SPEICHERN)..."
+        self._draw()
+        self.root.update_idletasks()
+
+        try:
+            calib_mp4 = ensure_calibrator_video(force=False)
+        except Exception as exc:
+            self.status_msg = f"KALIBRATOR-FEHLER: {exc}"
+            self._draw()
+            return
+
+        self.stop_playback(focus_deck=False)
+        subprocess.run(["pkill", "-u", str(os.getuid()), "-x", "mpv"], check=False)
+        dev_args, _ = self._audio_device_args()
+
+        osd_msg = (
+            "AIM // 4K60 AUDIO-SYNC METRONOM  |  [+/-] Delay in 5ms-Schritten justieren  |  "
+            "[ESC] Wert speichern & zurück"
+        )
+        cmd = [
+            "mpv",
+            "--fs",
+            "--vo=dmabuf-wayland",
+            "--hwdec=auto",
+            "--no-input-default-bindings",
+            "--cursor-autohide=always",
+            "--osc=no",
+            "--loop-file=inf",
+            "--osd-level=1",
+            "--osd-font=Monospace",
+            "--osd-font-size=22",
+            "--osd-color=#B8FF1A",
+            "--osd-back-color=#D0050505",
+            f"--osd-playing-msg={osd_msg}",
+            "--osd-duration=4500",
+            f"--volume={self.volume}",
+            f"--audio-delay={self.audio_delay:.3f}",
+            f"--input-conf={MPV_INPUT_CONF}",
+            f"--input-ipc-server={IPC_SOCK}",
+            *dev_args,
+            str(calib_mp4),
+        ]
+        self.play_mode = "VIDEO"
+        self.calibrating = True
+        self.playing_stem = "SYNC_CALIBRATOR"
+        self.active_playlist = []
+        self.proc = subprocess.Popen(
+            cmd,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
     def start_selected(self, force_audio_only: bool = False) -> None:
         if not self.filtered_tracks:
             return
         chosen = self.filtered_tracks[self.selected_idx]
-        use_video = (chosen.video_path is not None) and (not force_audio_only)
+        chosen_vid = chosen.preferred_video(self.visual_style)
+        use_video = (chosen_vid is not None) and (not force_audio_only)
 
+        # Playlist beschränkt sich automatisch auf den aktuell geöffneten Album-Ordner!
         if use_video:
-            pool = [t for t in self.filtered_tracks if t.video_path is not None]
+            pool = [t for t in self.filtered_tracks if t.preferred_video(self.visual_style) is not None]
         else:
-            pool = [t for t in self.filtered_tracks if (t.audio_path or t.video_path)]
+            pool = [t for t in self.filtered_tracks if (t.audio_path or t.preferred_video(self.visual_style))]
         if not pool:
             return
 
         if self.shuffle:
-            rest = [t for t in pool if t.stem != chosen.stem]
+            rest = [t for t in pool if t.rel_key != chosen.rel_key]
             random.shuffle(rest)
             playlist = [chosen] + rest
         else:
-            start_pos = next((i for i, t in enumerate(pool) if t.stem == chosen.stem), 0)
+            start_pos = next((i for i, t in enumerate(pool) if t.rel_key == chosen.rel_key), 0)
             playlist = pool[start_pos:] + pool[:start_pos]
 
         self.stop_playback(focus_deck=False)
@@ -553,6 +755,11 @@ class AimDeck:
             loop_args.append("--loop-playlist=inf")
 
         if use_video:
+            v_files = [
+                str(t.preferred_video(self.visual_style))
+                for t in playlist
+                if t.preferred_video(self.visual_style) is not None
+            ]
             cmd = [
                 "mpv",
                 "--fs",
@@ -576,13 +783,13 @@ class AimDeck:
                 f"--input-ipc-server={IPC_SOCK}",
                 *dev_args,
                 *loop_args,
-                *(str(t.video_path) for t in playlist if t.video_path),
+                *v_files,
             ]
             self.play_mode = "VIDEO"
             self.playing_stem = chosen.stem
-            self.status_msg = f"4K VIDEO AKTIV // {chosen.stem}"
+            self.status_msg = f"4K {STYLE_LABELS[self.visual_style]} // {chosen.stem}"
         else:
-            files = [str(t.audio_path or t.video_path) for t in playlist]
+            files = [str(t.audio_path or t.preferred_video(self.visual_style)) for t in playlist]
             cmd = [
                 "mpv",
                 "--no-video",
@@ -597,7 +804,7 @@ class AimDeck:
             self.play_mode = "AUDIO"
             self.playing_stem = chosen.stem
             self.time_pos = 0.0
-            self.status_msg = f"AUDIO DECK AKTIV // {chosen.stem}"
+            self.status_msg = f"AUDIO DECK // {chosen.stem}"
 
         self.proc = subprocess.Popen(
             cmd,
@@ -613,6 +820,12 @@ class AimDeck:
             self.height = event.height
             self._draw()
 
+    def _active_batch_album(self) -> str:
+        if self.folder_view and self.folders:
+            fk = self.folders[self.folder_idx].key
+            return "" if fk == ALL_FOLDERS_KEY else fk
+        return "" if self.current_folder == ALL_FOLDERS_KEY else self.current_folder
+
     def _on_key(self, event) -> None:
         was_asleep = ASLEEP_FLAG.exists()
         touch_activity(self.env, wake_tv=True)
@@ -627,7 +840,6 @@ class AimDeck:
         if self.play_mode == "VIDEO":
             if key in ("Escape", "BackSpace") or ch in ("b", "q", "x"):
                 self.stop_playback(focus_deck=True)
-                self.status_msg = "TRACK-AUSWAHL"
                 self._draw()
             elif key in ("Return", "KP_Enter", "Next") or ch == "n":
                 self._ipc_request(["playlist-next"])
@@ -665,6 +877,38 @@ class AimDeck:
             self._draw()
             return
 
+        # Flache Album-Ordner-Auswahl [F]
+        if self.folder_view:
+            nf = len(self.folders)
+            if key in ("Up", "k") and nf > 0:
+                self.folder_idx = (self.folder_idx - 1) % nf
+            elif key in ("Down", "j") and nf > 0:
+                self.folder_idx = (self.folder_idx + 1) % nf
+            elif key in ("Return", "KP_Enter") and nf > 0:
+                self.current_folder = self.folders[self.folder_idx].key
+                self.folder_view = False
+                self.selected_idx = 0
+                self._apply_filter()
+                self._save_settings()
+                lbl = "ALLE TRACKS" if self.current_folder == ALL_FOLDERS_KEY else self.current_folder
+                self.status_msg = f"ORDNER AKTIV: {lbl}"
+            elif key in ("Escape", "BackSpace") or ch == "f":
+                self.folder_view = False
+            elif ch == "m":
+                self._toggle_style()
+            elif ch == "b":
+                alb = self._active_batch_album()
+                q = add_quota(10, style=self.visual_style, album=alb)
+                self.worker_summary = read_summary()
+                self.status_msg = f"BATCH +10 [{STYLE_LABELS[self.visual_style]}] ({alb or 'ALLE'} -> {q} AKTIV)"
+            elif ch == "c":
+                self.start_calibrator()
+            elif ch == "q":
+                self.quit_deck()
+                return
+            self._draw()
+            return
+
         n = len(self.filtered_tracks)
         if key in ("Up", "k") and n > 0:
             self.selected_idx = (self.selected_idx - 1) % n
@@ -687,6 +931,10 @@ class AimDeck:
                 self._ipc_request(["cycle", "pause"])
             else:
                 self.start_selected(force_audio_only=False)
+        elif ch == "f":
+            self.folder_view = True
+        elif key == "BackSpace" and self.play_mode == "IDLE" and not self.filter_query and len(self.folders) > 1:
+            self.folder_view = True
         elif ch == "x" or key in ("Escape", "BackSpace"):
             if self.filter_query:
                 self.filter_query = ""
@@ -694,6 +942,10 @@ class AimDeck:
             elif self.play_mode != "IDLE":
                 self.stop_playback(focus_deck=True)
                 self.status_msg = "STOPPED"
+        elif ch == "m":
+            self._toggle_style()
+        elif ch == "c":
+            self.start_calibrator()
         elif key == "Left" and self.play_mode == "AUDIO":
             self._ipc_request(["seek", -10, "relative"])
         elif key == "Right" and self.play_mode == "AUDIO":
@@ -729,21 +981,26 @@ class AimDeck:
             if self.play_mode == "AUDIO":
                 self.start_selected(force_audio_only=True)
         elif ch == "b":
-            q = add_quota(10)
+            alb = self._active_batch_album()
+            q = add_quota(10, style=self.visual_style, album=alb)
             self.worker_summary = read_summary()
-            self.status_msg = f"BATCH +10 GESTARTET ({q} TRACKS FREIGEGEBEN)"
+            scope = f"ORDNER '{alb}'" if alb else "ALLE"
+            self.status_msg = f"BATCH +10 [{STYLE_LABELS[self.visual_style]}] ({scope} -> {q} AKTIV)"
         elif ch == "B":
             stop_all()
             self.worker_summary = read_summary()
             self.status_msg = "RENDER-BATCH GESTOPPT (KONTINGENT = 0)"
         elif ch == "1" and n > 0:
             chosen = self.filtered_tracks[self.selected_idx]
-            if chosen.video_path is not None:
-                self.status_msg = f"SCHON ALS {chosen.badge} VORHANDEN: {chosen.stem[:26]}"
+            st_lbl = STYLE_LABELS[self.visual_style]
+            if chosen.has_style_video(self.visual_style):
+                self.status_msg = f"SCHON ALS {st_lbl} VORHANDEN: {chosen.stem[:24]}"
+            elif chosen.audio_path is None:
+                self.status_msg = f"KEINE QUELLE FÜR NEU-RENDER: {chosen.stem[:24]}"
             else:
-                q = add_priority(chosen.stem)
+                q = add_priority(chosen.rel_key, style=self.visual_style)
                 self.worker_summary = read_summary()
-                self.status_msg = f"TRACK EINGEREIHT ({q} AKTIV): {chosen.stem[:28]}"
+                self.status_msg = f"EINGEREIHT [{st_lbl}] ({q} AKTIV): {chosen.stem[:24]}"
         elif ch == "z":
             ASLEEP_FLAG.touch()
             subprocess.Popen(
@@ -766,6 +1023,11 @@ class AimDeck:
 
         self._draw()
 
+    def _toggle_style(self) -> None:
+        self.visual_style = STYLE_IBPV if self.visual_style == STYLE_CONSTRUCT else STYLE_CONSTRUCT
+        self._save_settings()
+        self.status_msg = f"VISUAL-STIL -> {STYLE_LABELS[self.visual_style]}"
+
     def _adjust_volume(self, delta: int) -> None:
         self.volume = max(0, min(130, self.volume + delta))
         if self.play_mode != "IDLE":
@@ -784,9 +1046,7 @@ class AimDeck:
         if self.proc is not None:
             if self.proc.poll() is not None:
                 self.stop_playback(focus_deck=True)
-                self._save_settings()
-                self.status_msg = "TRACK-AUSWAHL"
-            elif self.play_mode == "VIDEO" and (now - self.last_ipc_sync > 0.6):
+            elif self.play_mode == "VIDEO" and (now - self.last_ipc_sync > 0.45):
                 self.last_ipc_sync = now
                 vol = self._ipc_request(["get_property", "volume"])
                 dly = self._ipc_request(["get_property", "audio-delay"])
@@ -795,7 +1055,7 @@ class AimDeck:
                     self.volume = int(round(vol))
                 if isinstance(dly, (int, float)):
                     self.audio_delay = round(float(dly), 3)
-                if isinstance(p_idx, int) and 0 <= p_idx < len(self.active_playlist):
+                if not self.calibrating and isinstance(p_idx, int) and 0 <= p_idx < len(self.active_playlist):
                     self.playing_stem = self.active_playlist[p_idx].stem
             elif self.play_mode == "AUDIO":
                 if now - self.last_ipc_sync > 0.15:
@@ -858,14 +1118,14 @@ class AimDeck:
         pad = int(36 * sc)
 
         f_title = ("Monospace", -max(14, int(22 * sc)), "bold")
-        f_meta = ("Monospace", -max(11, int(15 * sc)))
+        f_meta = ("Monospace", -max(11, int(14 * sc)))
         f_row = ("Monospace", -max(12, int(17 * sc)))
         f_row_b = ("Monospace", -max(12, int(17 * sc)), "bold")
         f_small = ("Monospace", -max(10, int(13 * sc)))
 
         active_item = self.filtered_tracks[self.selected_idx] if self.filtered_tracks else None
         bp = self._get_blueprint(active_item) if active_item else None
-        accent = bp["accent"] if bp else ACCENT_DEFAULT
+        accent = ACCENT_IBPV if self.visual_style == STYLE_IBPV else (bp["accent"] if bp else ACCENT_DEFAULT)
 
         # === HEADER ===
         hdr_y = pad + int(38 * sc)
@@ -876,14 +1136,14 @@ class AimDeck:
         )
 
         _, out_label = self._audio_device_args()
-        v_filter_tag = "4K/HD ONLY" if self.videos_only else "ALL MEDIA"
+        v_filter_tag = "4K/HD ONLY" if self.videos_only else "ALL"
         telemetry = (
-            f"OUT: {out_label}  |  VOL: {self.volume:3d}%  |  "
-            f"SYNC: {self.audio_delay * 1000:+4.0f}ms  |  "
-            f"SHUFFLE: {'ON ' if self.shuffle else 'OFF'}  |  "
-            f"LOOP: {self.loop_mode:<3}  |  {v_filter_tag}"
+            f"STYLE: {STYLE_LABELS[self.visual_style]}  |  OUT: {out_label}  |  "
+            f"VOL: {self.volume:3d}%  |  SYNC: {self.audio_delay * 1000:+4.0f}ms  |  "
+            f"SHUF: {'ON' if self.shuffle else 'OFF'}  |  LOOP: {self.loop_mode}  |  {v_filter_tag}"
         )
-        c.create_text(w - pad, pad + int(14 * sc), text=telemetry, fill=FG_DIM, font=f_meta, anchor="e")
+        t_col = ACCENT_IBPV if self.visual_style == STYLE_IBPV else FG_DIM
+        c.create_text(w - pad, pad + int(14 * sc), text=telemetry, fill=t_col, font=f_meta, anchor="e")
         c.create_line(pad, hdr_y, w - pad, hdr_y, fill=FG_WHITE, width=1)
 
         # === FOOTER ===
@@ -891,8 +1151,8 @@ class AimDeck:
         c.create_line(pad, ftr_y, w - pad, ftr_y, fill=FG_GRID, width=1)
 
         keys_help = (
-            "[ENTER] PLAY  [ESC] LISTE  [B] RENDER +10  [SHIFT+B] RENDER STOP  [1] TRACK RENDERN  "
-            "[Z] TV-SLEEP  [9/0] VOL  [+/-] SYNC  [V] 4K-FILTER  [U] USB  [Q] DESKTOP"
+            "[ENTER] PLAY  [F] ORDNER  [M] STIL (1/2)  [C] SYNC-TEST  [B] +10 RENDER  "
+            "[SHIFT+B] STOP  [1] TRACK RENDER  [Z] TV-SLEEP  [U] USB  [Q] DESKTOP"
         )
         c.create_text(pad, ftr_y + int(19 * sc), text=keys_help, fill=FG_DIM, font=f_small, anchor="w")
 
@@ -902,88 +1162,143 @@ class AimDeck:
         bot_y = ftr_y - int(16 * sc)
         c.create_line(split_x, top_y, split_x, bot_y, fill=FG_GRID, width=1)
 
-        # --- LINKS: ZENTRIERTES TRACK-KARUSSELL ---
+        # --- LINKS: ORDNER-AUSWAHL ODER ZENTRIERTES TRACK-KARUSSELL ---
         list_x0 = pad
         list_x1 = split_x - int(28 * sc)
         cur_y = top_y
 
-        total_t = len(self.filtered_tracks)
-        pos_label = f"{self.selected_idx + 1:02d} / {total_t:02d}" if total_t else "00 / 00"
-        c.create_text(
-            list_x0, cur_y + int(10 * sc),
-            text=f"TRACK MATRIX [{pos_label}]",
-            fill=FG_DIM, font=f_small, anchor="w",
-        )
-        cur_y += int(28 * sc)
-
-        if self.filter_active or self.filter_query:
-            cursor = "_" if self.filter_active else ""
-            f_col = accent if self.filter_active else FG_WHITE
-            c.create_rectangle(list_x0, cur_y, list_x1, cur_y + int(32 * sc), fill=BG_PANEL, outline=f_col)
-            c.create_text(
-                list_x0 + int(10 * sc), cur_y + int(16 * sc),
-                text=f"FILTER: {self.filter_query}{cursor}",
-                fill=f_col, font=f_row_b, anchor="w",
-            )
-            cur_y += int(42 * sc)
-
         row_h = max(28, int(42 * sc))
-        avail_h = max(row_h * 4, bot_y - cur_y - int(18 * sc))
-        max_rows = min(10, max(4, avail_h // row_h))
-
-        half = max_rows // 2
-        max_top = max(0, total_t - max_rows)
-        self.scroll_top = max(0, min(max_top, self.selected_idx - half))
-
-        if not self.filtered_tracks:
+        if self.folder_view:
+            nf = len(self.folders)
             c.create_text(
-                list_x0 + int(10 * sc), cur_y + int(24 * sc),
-                text="KEINE TRACKS GEFUNDEN ([R] RESCAN ODER [V] FILTER WECHSELN)",
-                fill=FG_DIM, font=f_row, anchor="w",
+                list_x0, cur_y + int(10 * sc),
+                text=f"ALBUM / ORDNER-AUSWAHL [{self.folder_idx + 1:02d} / {nf:02d}]  —  [ENTER] ÖFFNEN  |  [ESC/F] ZURÜCK",
+                fill=ACCENT_IBPV, font=f_small, anchor="w",
             )
-        else:
-            visible = self.filtered_tracks[self.scroll_top : self.scroll_top + max_rows]
-            for rel_i, item in enumerate(visible):
-                abs_i = self.scroll_top + rel_i
+            cur_y += int(28 * sc)
+            avail_h = max(row_h * 4, bot_y - cur_y - int(18 * sc))
+            max_rows = min(10, max(4, avail_h // row_h))
+            max_top = max(0, nf - max_rows)
+            f_top = max(0, min(max_top, self.folder_idx - max_rows // 2))
+
+            for rel_i, f_ent in enumerate(self.folders[f_top : f_top + max_rows]):
+                abs_i = f_top + rel_i
                 ry0 = cur_y + rel_i * row_h
                 ry1 = ry0 + row_h - int(4 * sc)
-                is_sel = abs_i == self.selected_idx
-                is_playing = (self.play_mode != "IDLE") and (item.stem == self.playing_stem)
+                is_sel = abs_i == self.folder_idx
+                is_cur = f_ent.key == self.current_folder
 
                 if is_sel:
                     c.create_rectangle(list_x0, ry0, list_x1, ry1, fill=BG_SEL, outline=FG_WHITE, width=1)
                     c.create_rectangle(list_x0, ry0, list_x0 + int(6 * sc), ry1, fill=accent, outline="")
-                elif is_playing:
+                elif is_cur:
                     c.create_rectangle(list_x0, ry0, list_x1, ry1, fill=BG_PANEL, outline=accent, width=1)
 
                 bx0 = list_x0 + int(14 * sc)
-                bx1 = bx0 + int(48 * sc)
-                b_fill = FG_WHITE if item.badge == "4K" else (BG_PANEL if item.badge == "AUD" else FG_DIM)
-                b_fg = BG_MAIN if item.badge in ("4K", "HD") else FG_DIM
-                c.create_rectangle(bx0, ry0 + int(6 * sc), bx1, ry1 - int(6 * sc), fill=b_fill, outline=FG_DIM)
-                c.create_text((bx0 + bx1) // 2, (ry0 + ry1) // 2, text=item.badge, fill=b_fg, font=f_small)
+                bx1 = bx0 + int(54 * sc)
+                tag = "ALL" if f_ent.key == ALL_FOLDERS_KEY else "DIR"
+                c.create_rectangle(bx0, ry0 + int(6 * sc), bx1, ry1 - int(6 * sc), fill=BG_PANEL, outline=FG_DIM)
+                c.create_text((bx0 + bx1) // 2, (ry0 + ry1) // 2, text=tag, fill=ACCENT_IBPV if tag == "ALL" else FG_WHITE, font=f_small)
 
-                play_marker = "▶ " if is_playing else f"{abs_i + 1:02d}  "
-                max_chars = max(22, int((list_x1 - bx1 - int(80 * sc)) / max(8.0, 10.2 * sc)))
-                title = item.stem if len(item.stem) <= max_chars else item.stem[: max_chars - 2] + ".."
-                t_color = accent if is_playing else (FG_WHITE if is_sel else "#C5C9D1")
                 c.create_text(
                     bx1 + int(14 * sc), (ry0 + ry1) // 2,
-                    text=f"{play_marker}{title}",
-                    fill=t_color, font=f_row_b if (is_sel or is_playing) else f_row, anchor="w",
+                    text=f"{abs_i + 1:02d}  {f_ent.title[:36]}",
+                    fill=FG_WHITE if is_sel else "#C5C9D1",
+                    font=f_row_b if is_sel else f_row,
+                    anchor="w",
                 )
+                stats = f"{f_ent.total_tracks:3d} TRK | S1:{f_ent.count_s1} S2:{f_ent.count_s2}"
+                c.create_text(list_x1 - int(10 * sc), (ry0 + ry1) // 2, text=stats, fill=FG_DIM, font=f_small, anchor="e")
+        else:
+            total_t = len(self.filtered_tracks)
+            pos_label = f"{self.selected_idx + 1:02d} / {total_t:02d}" if total_t else "00 / 00"
+            folder_lbl = "ALLE TRACKS" if self.current_folder == ALL_FOLDERS_KEY else self.current_folder
+            c.create_text(
+                list_x0, cur_y + int(10 * sc),
+                text=f"ORDNER: {folder_lbl[:32]} [{pos_label}]  —  [F] ORDNER WECHSELN",
+                fill=FG_DIM, font=f_small, anchor="w",
+            )
+            cur_y += int(28 * sc)
 
-                if item.npz_path or (CACHE / f"{item.stem}.npz").exists():
-                    c.create_text(list_x1 - int(10 * sc), (ry0 + ry1) // 2, text="DNA", fill=FG_DIM, font=f_small, anchor="e")
+            if self.filter_active or self.filter_query:
+                cursor = "_" if self.filter_active else ""
+                f_col = accent if self.filter_active else FG_WHITE
+                c.create_rectangle(list_x0, cur_y, list_x1, cur_y + int(32 * sc), fill=BG_PANEL, outline=f_col)
+                c.create_text(
+                    list_x0 + int(10 * sc), cur_y + int(16 * sc),
+                    text=f"FILTER: {self.filter_query}{cursor}",
+                    fill=f_col, font=f_row_b, anchor="w",
+                )
+                cur_y += int(42 * sc)
 
-            if total_t > max_rows:
-                sb_x = list_x1 + int(10 * sc)
-                sb_y0 = cur_y
-                sb_h = max_rows * row_h - int(4 * sc)
-                c.create_line(sb_x, sb_y0, sb_x, sb_y0 + sb_h, fill=FG_GRID, width=2)
-                thumb_h = max(int(18 * sc), int(sb_h * (max_rows / total_t)))
-                thumb_y = sb_y0 + int((sb_h - thumb_h) * (self.scroll_top / max(1, max_top)))
-                c.create_rectangle(sb_x - 2, thumb_y, sb_x + 3, thumb_y + thumb_h, fill=accent, outline="")
+            avail_h = max(row_h * 4, bot_y - cur_y - int(18 * sc))
+            max_rows = min(10, max(4, avail_h // row_h))
+            half = max_rows // 2
+            max_top = max(0, total_t - max_rows)
+            self.scroll_top = max(0, min(max_top, self.selected_idx - half))
+
+            if not self.filtered_tracks:
+                c.create_text(
+                    list_x0 + int(10 * sc), cur_y + int(24 * sc),
+                    text="KEINE TRACKS IN DIESER ANSICHT ([F] ORDNER ODER [V] FILTER WECHSELN)",
+                    fill=FG_DIM, font=f_row, anchor="w",
+                )
+            else:
+                visible = self.filtered_tracks[self.scroll_top : self.scroll_top + max_rows]
+                for rel_i, item in enumerate(visible):
+                    abs_i = self.scroll_top + rel_i
+                    ry0 = cur_y + rel_i * row_h
+                    ry1 = ry0 + row_h - int(4 * sc)
+                    is_sel = abs_i == self.selected_idx
+                    is_playing = (self.play_mode != "IDLE") and (item.stem == self.playing_stem)
+
+                    if is_sel:
+                        c.create_rectangle(list_x0, ry0, list_x1, ry1, fill=BG_SEL, outline=FG_WHITE, width=1)
+                        c.create_rectangle(list_x0, ry0, list_x0 + int(6 * sc), ry1, fill=accent, outline="")
+                    elif is_playing:
+                        c.create_rectangle(list_x0, ry0, list_x1, ry1, fill=BG_PANEL, outline=accent, width=1)
+
+                    badge = item.badge_text()
+                    bx0 = list_x0 + int(14 * sc)
+                    bx1 = bx0 + int(66 * sc)
+                    if item.video_s1 and item.video_s2:
+                        b_fill, b_fg = ACCENT_IBPV, BG_MAIN
+                    elif item.video_s2:
+                        b_fill, b_fg = "#74B816", BG_MAIN
+                    elif item.video_s1:
+                        b_fill, b_fg = FG_WHITE, BG_MAIN
+                    else:
+                        b_fill, b_fg = BG_PANEL, FG_DIM
+
+                    c.create_rectangle(bx0, ry0 + int(6 * sc), bx1, ry1 - int(6 * sc), fill=b_fill, outline=FG_DIM)
+                    c.create_text((bx0 + bx1) // 2, (ry0 + ry1) // 2, text=badge, fill=b_fg, font=f_small)
+
+                    play_marker = "▶ " if is_playing else f"{abs_i + 1:02d}  "
+                    max_chars = max(20, int((list_x1 - bx1 - int(80 * sc)) / max(8.0, 10.2 * sc)))
+                    disp_name = (
+                        f"{item.album} / {item.stem}"
+                        if (self.current_folder == ALL_FOLDERS_KEY and item.album)
+                        else item.stem
+                    )
+                    title = disp_name if len(disp_name) <= max_chars else disp_name[: max_chars - 2] + ".."
+                    t_color = accent if is_playing else (FG_WHITE if is_sel else "#C5C9D1")
+                    c.create_text(
+                        bx1 + int(14 * sc), (ry0 + ry1) // 2,
+                        text=f"{play_marker}{title}",
+                        fill=t_color, font=f_row_b if (is_sel or is_playing) else f_row, anchor="w",
+                    )
+
+                    if item.npz_path or (CACHE / f"{item.stem}.npz").exists():
+                        c.create_text(list_x1 - int(10 * sc), (ry0 + ry1) // 2, text="DNA", fill=FG_DIM, font=f_small, anchor="e")
+
+                if total_t > max_rows:
+                    sb_x = list_x1 + int(10 * sc)
+                    sb_y0 = cur_y
+                    sb_h = max_rows * row_h - int(4 * sc)
+                    c.create_line(sb_x, sb_y0, sb_x, sb_y0 + sb_h, fill=FG_GRID, width=2)
+                    thumb_h = max(int(18 * sc), int(sb_h * (max_rows / total_t)))
+                    thumb_y = sb_y0 + int((sb_h - thumb_h) * (self.scroll_top / max(1, max_top)))
+                    c.create_rectangle(sb_x - 2, thumb_y, sb_x + 3, thumb_y + thumb_h, fill=accent, outline="")
 
         # --- RECHTS: BLUEPRINT & LIVE COMPUTE KONSOLE ---
         rx0 = split_x + int(24 * sc)
@@ -998,16 +1313,17 @@ class AimDeck:
 
         if panel_item:
             pbp = self._get_blueprint(panel_item)
-            p_acc = pbp["accent"]
+            p_acc = ACCENT_IBPV if self.visual_style == STYLE_IBPV else pbp["accent"]
 
-            c.create_text(rx0, top_y + int(10 * sc), text="TRACK TELEMETRY //", fill=FG_DIM, font=f_small, anchor="w")
+            alb_tag = f" // {panel_item.album}" if panel_item.album else ""
+            c.create_text(rx0, top_y + int(10 * sc), text=f"TRACK TELEMETRY{alb_tag[:32]}", fill=FG_DIM, font=f_small, anchor="w")
             c.create_text(rx0, top_y + int(36 * sc), text=panel_item.stem[:40], fill=FG_WHITE, font=f_row_b, anchor="w")
 
             dur_val = self.duration if (self.play_mode == "AUDIO" and self.duration > 0) else pbp["duration"]
             dur_str = self._fmt_time(dur_val) if dur_val > 0 else "--:--"
             mode_info = (
-                f"MASTER: {panel_item.badge}   |   DURATION: {dur_str}   |   "
-                f"SCENES: {pbp['scenes'] or '-'}   |   DNA: {pbp['accent_name']}"
+                f"MASTERS: {panel_item.badge_text()}  |  ACTIVE: {STYLE_LABELS[self.visual_style]}  |  "
+                f"DUR: {dur_str}  |  SCENES: {pbp['scenes'] or '-'}"
             )
             c.create_text(rx0, top_y + int(62 * sc), text=mode_info, fill=FG_DIM, font=f_small, anchor="w")
 
@@ -1094,7 +1410,7 @@ class AimDeck:
         logs: list[str] = list(t.get("logs", []))
         is_active = stage not in ("", "IDLE")
 
-        bar_col = "#B8FF1A" if is_active else FG_GRID
+        bar_col = ACCENT_IBPV if is_active else FG_GRID
         c.create_rectangle(x0, y0, x0 + max(2, int(4 * sc)), y1, fill=bar_col, outline="")
 
         tx = x0 + pad_x
@@ -1105,26 +1421,21 @@ class AimDeck:
             nonlocal ty
             if ty + lh * 0.6 > max_y:
                 return
-            c.create_text(
-                tx, ty,
-                text=text[:max_cols],
-                fill=color,
-                font=f_con_b if bold else f_con,
-                anchor="nw",
-            )
+            c.create_text(tx, ty, text=text[:max_cols], fill=color, font=f_con_b if bold else f_con, anchor="nw")
             ty += lh
 
         if not is_active:
+            st_lbl = STYLE_LABELS[self.visual_style]
             hint = (
-                "[ENTER] STARTET 4K ZERO-COPY VIDEO  |  [ESC] ZURÜCK ZUR LISTE"
-                if panel_item.video_path
-                else "[ENTER] STARTET AUDIO  |  [B] GIBT NÄCHSTE 10 TRACKS ZUM 4K-RENDER FREI"
+                f"[ENTER] PLAY {st_lbl}  |  [M] STIL WECHSELN  |  [C] 4K SYNC-KALIBRATOR"
+                if panel_item.preferred_video(self.visual_style)
+                else f"[ENTER] AUDIO  |  [1] TRACK ALS {st_lbl} RENDERN  |  [B] +10 ORDNER-BATCH"
             )
             put(hint, FG_WHITE, bold=True)
             ty += int(4 * sc)
             put("── PIPELINE & SILICON TELEMETRY (IDLE / /dev/shm) ──────────────────────", FG_DIM)
             put("NPU : Hailo-10H (PCIe Gen3 8.0 GT/s) :: resnet_v1_50_h10.hef [STANDBY]", FG_DIM)
-            put("GPU : VideoCore VII EGL/GLES 3.1     :: procrastinatus.glsl (12 regimes)", FG_DIM)
+            put("GPU : VideoCore VII EGL/GLES 3.1     :: (1) procrastinatus | (2) ibpv", FG_DIM)
             put(f"MEM : tmpfs /dev/shm zero-SSD bus    :: SoC temp = {t.get('temp_c', '--')}°C", FG_DIM)
             if logs:
                 ty += int(6 * sc)
@@ -1144,11 +1455,11 @@ class AimDeck:
         filled = max(0, min(bar_w, int(round((pct / 100.0) * bar_w))))
         bar_str = "#" * filled + "." * (bar_w - filled)
 
-        if "frame" in t and stage.endswith("_MASTER"):
+        if "frame" in t and ("MASTER" in stage or "IBPV" in stage):
             put(
                 f"[{bar_str}] {pct:5.1f}% | {t.get('done', 0)}/{t.get('total', 0)}f | "
                 f"{t.get('rfps', 0.0):.2f}fps | ETA {t.get('eta_min', 0.0):.1f}m",
-                "#B8FF1A",
+                ACCENT_IBPV,
                 bold=True,
             )
             put(
@@ -1201,7 +1512,7 @@ class AimDeck:
             )
             ty += int(4 * sc)
         else:
-            put(f"[{bar_str}] {pct:5.1f}% | {t.get('detail', '')} | {temp_c}°C", "#B8FF1A", bold=True)
+            put(f"[{bar_str}] {pct:5.1f}% | {t.get('detail', '')} | {temp_c}°C", ACCENT_IBPV, bold=True)
             ty += int(6 * sc)
 
         put("── [04] PIPELINE STREAM (/dev/shm ringbuffer) ──────────────────────────", FG_DIM, bold=True)

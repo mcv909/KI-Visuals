@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
 Modul 3: Headless EGL/ModernGL Renderer -> FFmpeg HEVC (60 FPS).
-Einzel- und Batch-Mastering inkl. Track-DNA, 12 Sub-Varianten und Wayland-Zero-Copy-Playback.
+Unterstützt Stil (1) CONSTRUCT (procrastinatus.glsl) & Stil (2) IBPV (ibpv.glsl),
+flache Album-Ordner, /dev/shm Live-Telemetrie und Wayland-Zero-Copy-Playback.
 """
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -14,16 +14,26 @@ from pathlib import Path
 os.environ.setdefault("MESA_GL_VERSION_OVERRIDE", "3.3")
 os.environ.setdefault("MESA_GLSL_VERSION_OVERRIDE", "330")
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
 import moderngl
 import numpy as np
 
 from choreographer import SCENE_NAMES, choreograph_track
-from deconstructor import INBOX, LIBRARY, analyze_track, find_tracks
+from deconstructor import analyze_track
+from ibpv import bind_ibpv_uniforms, load_shader_source
+from library import (
+    RENDERS,
+    STYLE_IBPV,
+    iter_audio_entries,
+    move_from_inbox,
+    normalize_style,
+    render_filename,
+    resolve_audio_input,
+)
 from telemetry import emit_log, update_telemetry
-
-ROOT = Path(__file__).resolve().parent.parent
-SHADERS = ROOT / "shaders"
-RENDERS = ROOT / "renders"
 
 VERTEX_SHADER = """
 #version 330
@@ -48,24 +58,33 @@ def set_u(prog: moderngl.Program, name: str, value) -> None:
         prog[name].value = value
 
 
-def build_output_path(audio_path: Path, res_key: str, start_sec: float, duration_sec: float) -> Path:
+def build_output_path(
+    audio_path: Path,
+    res_key: str,
+    style_id: str,
+    start_sec: float,
+    duration_sec: float,
+) -> Path:
     is_slice = start_sec > 0.0 or duration_sec > 0.0
     slice_tag = f"_{int(start_sec)}s-{int(start_sec + duration_sec)}s" if is_slice else "_FULL"
-    return RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.mp4"
+    return RENDERS / render_filename(audio_path.stem, res_key, style_id, slice_tag)
 
 
 def render_track(
-    audio_path: Path,
+    track_input: Path | str,
     res_key: str = "1080p",
     start_sec: float = 0.0,
     duration_sec: float = 0.0,
     crf: int = 19,
     preset: str = "ultrafast",
-    shader_name: str = "procrastinatus.glsl",
+    style: str = "1",
     overwrite: bool = False,
 ) -> Path:
+    audio_path, _album = resolve_audio_input(str(track_input))
+    style_id = normalize_style(style)
     RENDERS.mkdir(parents=True, exist_ok=True)
-    expected_out = build_output_path(audio_path, res_key, start_sec, duration_sec)
+
+    expected_out = build_output_path(audio_path, res_key, style_id, start_sec, duration_sec)
     if expected_out.exists() and not overwrite and start_sec == 0.0 and duration_sec == 0.0:
         print(f"[SKIP] Master existiert bereits: {expected_out.name} (--overwrite zum Neu-Rendern)")
         return expected_out
@@ -95,13 +114,14 @@ def render_track(
         if (start_frame > 0 or end_frame < total_frames)
         else "_FULL"
     )
-    out_path = RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.mp4"
-    tmp_path = RENDERS / f"{audio_path.stem}_{res_key}60{slice_tag}.part.mp4"
+    out_name = render_filename(audio_path.stem, res_key, style_id, slice_tag)
+    out_path = RENDERS / out_name
+    tmp_path = RENDERS / out_name.replace(".mp4", ".part.mp4")
 
-    shader_path = SHADERS / shader_name
-    frag_src = shader_path.read_text(encoding="utf-8")
+    frag_src = load_shader_source(style_id)
+    style_tag = "IBPV" if style_id == STYLE_IBPV else "CONSTRUCT"
 
-    print(f"\n=== RENDER START: {audio_path.name} ===")
+    print(f"\n=== RENDER START [{style_tag}]: {audio_path.name} ===")
     print(
         f"Auflösung: {width}x{height} @ {fps} FPS | "
         f"Abschnitt: {actual_start:.1f}s .. {actual_start + actual_dur:.1f}s ({n_render} Frames)"
@@ -189,7 +209,7 @@ def render_track(
     svd_6d = choreo_data.get("svd_6d")
     novelty_w = choreo_data.get("novelty_w")
 
-    emit_log(f"v3d_egl: {width}x{height}@{fps} -> libx265(crf={crf}) pipe opened")
+    emit_log(f"v3d_egl[{style_tag}]: {width}x{height}@{fps} -> libx265(crf={crf}) pipe opened")
     last_telem_t = 0.0
     last_logged_scene = -1
     last_stream_log_t = time.perf_counter()
@@ -207,33 +227,60 @@ def render_track(
             prev_tex = tex_b if ping else tex_a
             ping = not ping
 
-            win_spec = spec_padded[f : f + 64][::-1]
-            spec_tex.write(np.ascontiguousarray(win_spec).tobytes())
-
             target_fbo.use()
-            spec_tex.use(location=0)
-            prev_tex.use(location=1)
-
-            set_u(prog, "u_time", float(f / fps))
-            set_u(prog, "u_phase", float(phase[f]))
-            set_u(prog, "u_sub", float(sub[f]))
-            set_u(prog, "u_low", float(low[f]))
-            set_u(prog, "u_mid", float(mid[f]))
-            set_u(prog, "u_high", float(high[f]))
-            set_u(prog, "u_kick", float(kick[f]))
-            set_u(prog, "u_glitch", float(glitch[f]))
-            set_u(prog, "u_tension", float(tension[f]))
-            set_u(prog, "u_centroid", float(centroid[f]))
-
             sw = scene_w[f]
-            set_u(prog, "u_scene", (float(sw[0]), float(sw[1]), float(sw[2]), float(sw[3])))
-            set_u(prog, "u_variant", float(variant[f]))
-            set_u(prog, "u_complexity", float(complexity[f]))
-            set_u(prog, "u_asymmetry", float(asymmetry[f]))
-            set_u(prog, "u_feedback", float(feedback[f]))
-            set_u(prog, "u_invert", float(invert[f]))
-            set_u(prog, "u_beat_step", float(beat_step[f]))
-            set_u(prog, "u_glitch_step", float(glitch_step[f]))
+
+            if style_id == STYLE_IBPV:
+                bind_ibpv_uniforms(
+                    prog,
+                    width,
+                    height,
+                    f / fps,
+                    sw,
+                    int(variant[f]),
+                    sub[f],
+                    low[f],
+                    mid[f],
+                    high[f],
+                    centroid[f],
+                    kick[f],
+                    glitch[f],
+                    tension[f],
+                    complexity[f],
+                    asymmetry[f],
+                    feedback[f],
+                    track_seed,
+                    int(beat_step[f]),
+                    int(glitch_step[f]),
+                    phase[f],
+                    invert[f],
+                    spec_raw[f],
+                )
+            else:
+                win_spec = spec_padded[f : f + 64][::-1]
+                spec_tex.write(np.ascontiguousarray(win_spec).tobytes())
+                spec_tex.use(location=0)
+                prev_tex.use(location=1)
+
+                set_u(prog, "u_time", float(f / fps))
+                set_u(prog, "u_phase", float(phase[f]))
+                set_u(prog, "u_sub", float(sub[f]))
+                set_u(prog, "u_low", float(low[f]))
+                set_u(prog, "u_mid", float(mid[f]))
+                set_u(prog, "u_high", float(high[f]))
+                set_u(prog, "u_kick", float(kick[f]))
+                set_u(prog, "u_glitch", float(glitch[f]))
+                set_u(prog, "u_tension", float(tension[f]))
+                set_u(prog, "u_centroid", float(centroid[f]))
+
+                set_u(prog, "u_scene", (float(sw[0]), float(sw[1]), float(sw[2]), float(sw[3])))
+                set_u(prog, "u_variant", float(variant[f]))
+                set_u(prog, "u_complexity", float(complexity[f]))
+                set_u(prog, "u_asymmetry", float(asymmetry[f]))
+                set_u(prog, "u_feedback", float(feedback[f]))
+                set_u(prog, "u_invert", float(invert[f]))
+                set_u(prog, "u_beat_step", float(beat_step[f]))
+                set_u(prog, "u_glitch_step", float(glitch_step[f]))
 
             vao.render(moderngl.TRIANGLE_STRIP)
 
@@ -318,7 +365,7 @@ def render_track(
                     )
 
                     update_telemetry(
-                        stage=f"{res_key.upper()}_MASTER",
+                        stage=f"{res_key.upper()}_{'IBPV' if style_id == STYLE_IBPV else 'MASTER'}",
                         track=audio_path.name,
                         pct=round(100.0 * done / n_render, 2),
                         frame=int(f),
@@ -361,6 +408,7 @@ def render_track(
                             "inv": int(invert[f] > 0.5),
                         },
                     )
+
                 if done % 60 == 0 or done == n_render:
                     elapsed = time.perf_counter() - t0
                     rfps = done / max(elapsed, 1e-3)
@@ -380,7 +428,7 @@ def render_track(
                         print(f"\r  {line}", end="", flush=True)
                     elif done % 600 == 0 or done == n_render:
                         print(f"  {line}", flush=True)
-                
+
     finally:
         if proc.stdin:
             proc.stdin.close()
@@ -409,27 +457,32 @@ def render_track(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Procrastinatus 60-FPS GPU/HEVC Renderer")
-    parser.add_argument("query", help="Teilname des Tracks (z.B. 'locomotion') oder 'all' für Batch-Modus")
+    parser = argparse.ArgumentParser(description="AIM Constructivist & IBPV 60-FPS GPU/HEVC Renderer")
+    parser.add_argument("query", help="Pfad, 'Album/Datei', Teilname (z.B. 'Chatter') oder 'all'")
     parser.add_argument("--res", choices=list(RESOLUTIONS.keys()), default="1080p", help="720p, 1080p oder 4k")
     parser.add_argument("--start", type=float, default=0.0, help="Startzeit in Sekunden")
     parser.add_argument("--duration", type=float, default=0.0, help="Dauer in Sekunden (0 = ganzer Track)")
     parser.add_argument("--crf", type=int, default=19, help="HEVC Qualitätsfaktor (kleiner = schärfer)")
     parser.add_argument("--preset", default="ultrafast", help="x265 Preset (ultrafast, superfast, fast)")
     parser.add_argument("--overwrite", action="store_true", help="Vorhandene Master-Videos überschreiben")
-    parser.add_argument("--move-inbox", action="store_true", help="Fertige Tracks aus inbox nach library verschieben")
+    parser.add_argument("--move-inbox", action="store_true", help="Fertige Tracks inkl. Album-Ordner nach library verschieben")
     parser.add_argument("--play", action="store_true", help="Direkt nach dem Rendern im Vollbild abspielen")
+    parser.add_argument("--style", default="1", choices=["1", "2", "constructivist", "ibpv"], help="1=Constructivist, 2=IBPV")
     args = parser.parse_args()
 
-    tracks = find_tracks(args.query)
-    if not tracks:
-        print(f"Kein Track passend zu '{args.query}' in music/inbox oder music/library gefunden.")
-        sys.exit(1)
-
-    is_batch = args.query.lower() == "all"
-    target_tracks = tracks if is_batch else [tracks[0]]
-    if not is_batch and len(tracks) > 1:
-        print(f"[INFO] Mehrere Treffer für '{args.query}', nutze: {tracks[0].name}")
+    is_batch = args.query.strip().lower() == "all"
+    if is_batch:
+        target_tracks = [p for p, _alb, _rk in iter_audio_entries()]
+        if not target_tracks:
+            print("Keine Audio-Tracks in music/inbox oder music/library gefunden.")
+            sys.exit(1)
+    else:
+        try:
+            resolved_path, _alb = resolve_audio_input(args.query)
+            target_tracks = [resolved_path]
+        except FileNotFoundError as exc:
+            print(exc)
+            sys.exit(1)
 
     rendered_videos = []
     for idx, track in enumerate(target_tracks, start=1):
@@ -443,15 +496,15 @@ def main() -> None:
                 duration_sec=args.duration,
                 crf=args.crf,
                 preset=args.preset,
+                style=args.style,
                 overwrite=args.overwrite,
             )
             rendered_videos.append(out_video)
 
-            if args.move_inbox and track.parent == INBOX and args.start == 0.0 and args.duration == 0.0:
-                LIBRARY.mkdir(parents=True, exist_ok=True)
-                dest = LIBRARY / track.name
-                shutil.move(str(track), str(dest))
-                print(f"[LIBRARY] Verschoben nach: {dest}")
+            if args.move_inbox and args.start == 0.0 and args.duration == 0.0:
+                moved = move_from_inbox(track)
+                if moved != track:
+                    print(f"[LIBRARY] Verschoben nach: {moved}")
         except Exception as exc:
             print(f"[FEHLER] Track '{track.name}' fehlgeschlagen: {exc}")
             if not is_batch:

@@ -1,37 +1,38 @@
 #!/usr/bin/env python3
 """
-AIM // QUOTA-CONTROLLED 4K WORKER & THERMAL GUARD
-Rendert nur freigegebene Kontingente (z.B. 10er-Batches oder Prioritäts-Tracks),
-schützt den Pi 5 automatisch vor Dauerhitze (>78°C) und steuert den HDMI-Standby.
+AIM // QUOTA-, FOLDER- & STYLE-AWARE 4K WORKER
+Unterstützt flache Album-Ordner sowie Stil (1) CONSTRUCT und Stil (2) IBPV.
 """
 import argparse
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
-import sys
-
-from batch import (
-     clear_cancel,
-    consume_one,
-    get_cpu_temp,
-    get_state,
-    prune_priorities,
-)
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
+for extra in (ROOT / "src", ROOT / "tools"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+from batch import clear_cancel, consume_one, get_cpu_temp, get_state, prune_priorities
+from library import (
+    CACHE,
+    RENDERS,
+    ROOT_FOLDER_LABEL,
+    STYLE_CONSTRUCT,
+    STYLE_IBPV,
+    STYLE_LABELS,
+    iter_audio_entries,
+    render_filename,
+)
 from telemetry import emit_log, update_telemetry
-INBOX = ROOT / "music" / "inbox"
-LIBRARY = ROOT / "music" / "library"
-RENDERS = ROOT / "renders"
-CACHE = ROOT / "cache"
+
 STATUS_FILE = CACHE / "render_status.txt"
 PYTHON_BIN = ROOT / ".venv" / "bin" / "python"
 RENDERER_SCRIPT = ROOT / "src" / "renderer.py"
 
-AUDIO_EXTS = {".flac", ".wav", ".mp3", ".ogg", ".m4a", ".aac", ".opus"}
 ACTIVITY_FILE = Path(f"/tmp/aim_last_activity_{os.getuid()}")
 ASLEEP_FLAG = Path(f"/tmp/aim_tv_asleep_{os.getuid()}")
 
@@ -117,32 +118,38 @@ def cleanup_corrupt_renders() -> None:
             mp4.unlink(missing_ok=True)
 
 
-def find_pending_tracks(res_key: str) -> list[Path]:
-    seen: set[str] = set()
-    pending: list[Path] = []
-    for folder in (INBOX, LIBRARY):
-        if not folder.exists():
-            continue
-        for track in sorted(folder.iterdir()):
-            if track.is_file() and track.suffix.lower() in AUDIO_EXTS and track.stem not in seen:
-                seen.add(track.stem)
-                if not (RENDERS / f"{track.stem}_{res_key}60_FULL.mp4").exists():
-                    pending.append(track)
+def find_pending_by_style(res_key: str, style: str) -> list[tuple[Path, str, str]]:
+    pending: list[tuple[Path, str, str]] = []
+    for p, album, rel_key in iter_audio_entries():
+        out_file = RENDERS / render_filename(p.stem, res_key, style, "_FULL")
+        if not out_file.exists():
+            pending.append((p, album, rel_key))
     return pending
 
 
-def run_single_render(track: Path, res_key: str, active_tickets: int, total_open: int, max_temp: float) -> bool:
-    """Rendert einen Track. Gibt True zurück, wenn er regulär fertiggestellt wurde."""
+def run_single_render(
+    track_path: Path,
+    rel_key: str,
+    style: str,
+    res_key: str,
+    active_tickets: int,
+    total_open: int,
+    max_temp: float,
+) -> bool:
+    st_lbl = STYLE_LABELS.get(style, "(1)")
     write_status(
-        f"{track.name}  (Batch rest: {active_tickets} | Gesamt offen: {total_open})",
-        f"Starte {res_key.upper()}-Engine ({get_cpu_temp():.1f}°C)...",
+        f"{rel_key} [{st_lbl}] (Rest: {active_tickets} | Offen: {total_open})",
+        f"Starte {res_key.upper()} {st_lbl} ({get_cpu_temp():.1f}°C)...",
     )
     cmd = [
         "nice", "-n", "15",
         str(PYTHON_BIN), "-u", str(RENDERER_SCRIPT),
-        track.name, "--res", res_key, "--move-inbox",
+        str(track_path),
+        "--res", res_key,
+        "--style", style,
+        "--move-inbox",
     ]
-    print(f"[WORKER] Starte {res_key.upper()}-Mastering ({active_tickets} im Kontingent): {track.name}", flush=True)
+    print(f"[WORKER] Starte {res_key.upper()} {st_lbl}: {rel_key}", flush=True)
     proc = subprocess.Popen(cmd, start_new_session=True)
     paused = False
     thermal_pause = False
@@ -159,8 +166,7 @@ def run_single_render(track: Path, res_key: str, active_tickets: int, total_open
                 clear_cancel()
                 emit_log("worker: render batch stopped by user (quota=0)")
                 update_telemetry(stage="IDLE", detail="Batch manuell gestoppt.")
-                write_status("BATCH GESTOPPT", "Laufender Render sauber abgebrochen (Kontingent = 0).")
-                print("[WORKER] Render-Batch manuell gestoppt.", flush=True)
+                write_status("BATCH GESTOPPT", "Laufender Render sauber abgebrochen.")
                 return False
 
             playing = is_mpv_playing()
@@ -176,11 +182,9 @@ def run_single_render(track: Path, res_key: str, active_tickets: int, total_open
                 paused = True
                 reason = "[TV AKTIV]" if playing else f"[KÜHLPAUSE {temp:.0f}°C]"
                 annotate_status(reason)
-                print(f"[WORKER] Pausiere Renderlauf {reason}", flush=True)
             elif not should_pause and paused:
                 os.killpg(proc.pid, signal.SIGCONT)
                 paused = False
-                print("[WORKER] Setze Renderlauf fort.", flush=True)
 
             time.sleep(1.5)
     except BaseException:
@@ -192,11 +196,11 @@ def run_single_render(track: Path, res_key: str, active_tickets: int, total_open
 
     touch_activity()
     if proc.returncode == 0:
-        consume_one(track.stem)
+        consume_one(rel_key, style)
         return True
 
     cleanup_corrupt_renders()
-    write_status(f"FEHLER BEI {track.name}", f"Exit-Code {proc.returncode}")
+    write_status(f"FEHLER BEI {track_path.name}", f"Exit-Code {proc.returncode}")
     time.sleep(8.0)
     return False
 
@@ -205,7 +209,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--res", choices=["720p", "1080p", "4k"], default="4k")
     parser.add_argument("--idle-minutes", type=float, default=15.0)
-    parser.add_argument("--max-temp", type=float, default=78.0, help="Kühlpause ab Temperatur in °C")
+    parser.add_argument("--max-temp", type=float, default=78.0)
     args = parser.parse_args()
 
     env = build_display_env()
@@ -219,63 +223,92 @@ def main() -> None:
             touch_activity()
             ASLEEP_FLAG.unlink(missing_ok=True)
 
-        pending = find_pending_tracks(args.res)
-        pending_map = {p.stem: p for p in pending}
-        prune_priorities(set(pending_map.keys()))
+        pend_s1 = find_pending_by_style(args.res, STYLE_CONSTRUCT)
+        pend_s2 = find_pending_by_style(args.res, STYLE_IBPV)
+        map_by_style = {
+            STYLE_CONSTRUCT: {rk: (p, alb, rk) for p, alb, rk in pend_s1},
+            STYLE_IBPV: {rk: (p, alb, rk) for p, alb, rk in pend_s2},
+        }
+        stem_fallback = {
+            STYLE_CONSTRUCT: {p.stem: (p, alb, rk) for p, alb, rk in pend_s1},
+            STYLE_IBPV: {p.stem: (p, alb, rk) for p, alb, rk in pend_s2},
+        }
+
+        valid_pairs: set[tuple[str, str]] = set()
+        for st_id in (STYLE_CONSTRUCT, STYLE_IBPV):
+            for rk in map_by_style[st_id]:
+                valid_pairs.add((rk, st_id))
+            for st_name in stem_fallback[st_id]:
+                valid_pairs.add((st_name, st_id))
+        prune_priorities(valid_pairs)
 
         st = get_state()
         if st["cancel"]:
             clear_cancel()
 
-        target: Path | None = None
-        for prio_stem in st["priority"]:
-            if prio_stem in pending_map:
-                target = pending_map[prio_stem]
-                break
-        if target is None and st["quota"] > 0 and pending:
-            target = pending[0]
+        chosen_tuple: tuple[Path, str, str] | None = None
+        chosen_style: str = st["style"]
 
-        if target is not None:
+        # 1) Einzeltrack-Prioritäten zuerst
+        for item in st["priority"]:
+            t_key = item["track"]
+            t_style = item["style"]
+            found = map_by_style[t_style].get(t_key) or stem_fallback[t_style].get(t_key)
+            if found:
+                chosen_tuple = found
+                chosen_style = t_style
+                break
+
+        # 2) Allgemeines +10-Kontingent (bevorzugt aktiven Album-Ordner, falls gesetzt)
+        active_pending = pend_s2 if st["style"] == STYLE_IBPV else pend_s1
+        if chosen_tuple is None and st["quota"] > 0 and active_pending:
+            pref_album = st.get("album", "")
+            if pref_album == ROOT_FOLDER_LABEL:
+                album_hits = [x for x in active_pending if x[1] == ""]
+            elif pref_album:
+                album_hits = [x for x in active_pending if x[1] == pref_album]
+            else:
+                album_hits = []
+            chosen_tuple = album_hits[0] if album_hits else active_pending[0]
+            chosen_style = st["style"]
+
+        if chosen_tuple is not None:
+            t_path, _alb, rel_key = chosen_tuple
             active_tickets = st["quota"] + len(st["priority"])
+            open_cnt = len(pend_s2 if chosen_style == STYLE_IBPV else pend_s1)
+
             if is_mpv_playing():
                 write_status(
-                    f"BATCH BEREIT ({active_tickets} freigegeben | {len(pending)} offen)",
-                    f"Wartet auf Ende der Wiedergabe -> {target.name[:36]}",
+                    f"BATCH BEREIT ({active_tickets} aktiv | {STYLE_LABELS[chosen_style]})",
+                    f"Wartet auf Wiedergabe-Ende -> {t_path.name[:34]}",
                 )
-                update_telemetry(stage="IDLE", detail=f"Bereit ({open_info})")
                 time.sleep(3.0)
                 continue
 
             temp = get_cpu_temp()
             if temp >= args.max_temp:
-                write_status(
-                    f"KÜHLPAUSE VOR NÄCHSTEM TRACK ({temp:.1f}°C)",
-                    "Warte bis SoC unter 67°C abgekühlt ist...",
-                )
+                write_status(f"KÜHLPAUSE ({temp:.1f}°C)", "Warte bis SoC unter 67°C abgekühlt ist...")
                 while get_cpu_temp() > 67.0:
                     time.sleep(4.0)
 
-            run_single_render(target, args.res, active_tickets, len(pending), args.max_temp)
+            run_single_render(t_path, rel_key, chosen_style, args.res, active_tickets, open_cnt, args.max_temp)
             continue
 
-        # Kein aktives Render-Kontingent -> Ruhemodus & HDMI-Standby-Timer
-        if not pending and (st["quota"] > 0 or st["priority"]):
+        if not active_pending and st["quota"] > 0:
             consume_one()
 
         idle_sec = get_idle_seconds()
         rem_min = max(0.0, args.idle_minutes - (idle_sec / 60.0))
-        open_info = f"{len(pending)} ungerendert" if pending else "alle fertig"
+        open_info = f"S1:{len(pend_s1)} offen | S2:{len(pend_s2)} offen"
 
         if not is_mpv_playing() and idle_sec >= args.idle_minutes * 60.0:
             if not ASLEEP_FLAG.exists():
-                write_status("HDMI STANDBY AKTIV", f"Ruhemodus ({open_info}) - Tastendruck weckt TV.")
+                write_status("HDMI STANDBY AKTIV", f"Ruhemodus ({open_info})")
                 subprocess.run(["wlopm", "--off", "*"], env=env, check=False)
                 ASLEEP_FLAG.touch()
         else:
-            write_status(
-                f"BEREIT ({open_info})",
-                f"Warte auf '[B] +10' (TV-Standby in {rem_min:.0f}m)",
-            )
+            write_status(f"BEREIT ({open_info})", f"[B] +10 | [M] Stil | TV-Standby in {rem_min:.0f}m")
+            update_telemetry(stage="IDLE", detail=f"Bereit ({open_info})")
 
         time.sleep(3.0)
 
