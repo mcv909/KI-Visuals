@@ -75,7 +75,7 @@ def render_track(
     res_key: str = "1080p",
     start_sec: float = 0.0,
     duration_sec: float = 0.0,
-    crf: int = 19,
+    crf: int = 23,
     preset: str = "ultrafast",
     style: str = "1",
     overwrite: bool = False,
