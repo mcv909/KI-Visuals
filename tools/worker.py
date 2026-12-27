@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -196,12 +197,16 @@ def run_single_render(
 
     touch_activity()
     if proc.returncode == 0:
-        consume_one(rel_key, style)
-        return True
-
-    cleanup_corrupt_renders()
-    write_status(f"FEHLER BEI {track_path.name}", f"Exit-Code {proc.returncode}")
-    time.sleep(8.0)
+        err_msg = f"ABBRUCH {track_path.name[:26]} (Exit-Code {proc.returncode})"
+        emit_log(f"ERROR: {err_msg}")
+        update_telemetry(stage="IDLE", detail=err_msg)
+        cleanup_corrupt_renders()
+        write_status(f"FEHLER BEI {track_path.name}", f"Exit-Code {proc.returncode}")
+        stop_all_on_crash = proc.returncode in (-9, 137, 1)
+    if stop_all_on_crash:
+        from batch import stop_all
+        stop_all()
+    time.sleep(5.0)
     return False
 
 
@@ -291,6 +296,17 @@ def main() -> None:
                 while get_cpu_temp() > 67.0:
                     time.sleep(4.0)
 
+            free_gb = shutil.disk_usage(RENDERS).free / (1024 ** 3)
+            if free_gb < 4.0:
+                from batch import stop_all
+                stop_all()
+                msg = f"RENDER GESTOPPT: NUR NOCH {free_gb:.1f} GB FREI AUF DATENTRÄGER!"
+                emit_log(f"disk_guard: {msg}")
+                write_status("SPEICHERPLATZ VOLL (<4 GB)", "Bitte Platz schaffen oder externe SSD mounten.")
+                update_telemetry(stage="IDLE", detail=msg)
+                time.sleep(5.0)
+                continue
+            
             run_single_render(t_path, rel_key, chosen_style, args.res, active_tickets, open_cnt, args.max_temp)
             continue
 

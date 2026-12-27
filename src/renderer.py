@@ -175,6 +175,7 @@ def render_track(
         "-map", "0:v:0", "-map", "1:a:0",
         "-vf", "vflip,format=yuv420p",
         "-c:v", "libx265", "-preset", preset, "-crf", str(crf),
+        "-x265-params", "pools=3:frame-threads=1:rc-lookahead=10",
         "-tag:v", "hvc1",
         "-c:a", "aac", "-b:a", "320k",
         "-shortest",

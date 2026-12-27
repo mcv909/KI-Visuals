@@ -77,7 +77,19 @@ def _with_lock(fn):
 
 
 def get_state() -> dict:
-    return _with_lock(lambda s: (s, dict(s)))
+    state = {"quota": 0, "style": _preferred_deck_style(), "album": "", "priority": [], "cancel": False}
+    if not QUOTA_FILE.exists():
+        return state
+    try:
+        loaded = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
+        state["quota"] = max(0, int(loaded.get("quota", 0)))
+        state["style"] = normalize_style(loaded.get("style", state["style"]))
+        state["album"] = str(loaded.get("album", ""))
+        state["priority"] = _normalize_prio_list(list(loaded.get("priority", [])))
+        state["cancel"] = bool(loaded.get("cancel", False))
+    except Exception:
+        pass
+    return state
 
 
 def add_quota(count: int = 10, style: str | None = None, album: str | None = None) -> int:
