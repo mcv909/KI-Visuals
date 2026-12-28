@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-AIM // RENDER BATCH CONTROLLER (STYLE- & ALBUM-AWARE)
-Verwaltet Render-Kontingente (+10 Tracks, Einzeltrack-Priorität, Stil 1/2 & Album-Fokus).
+AIM // RENDER BATCH CONTROLLER (STYLE-, RES- & ALBUM-AWARE)
+Verwaltet Render-Kontingente (+10 Tracks, Einzeltrack-Priorität, 1080p/4K, Stil 1/2 & Album-Fokus).
 """
 import argparse
 import fcntl
@@ -22,6 +22,18 @@ LOCK_FILE = CACHE / "render_quota.lock"
 STATUS_FILE = CACHE / "render_status.txt"
 SETTINGS_PATH = CACHE / "deck_settings.json"
 
+RES_RANK = {"720p": 1, "1080p": 2, "4k": 3}
+RES_LABELS = {"720p": "720P", "1080p": "1080P", "4k": "4K"}
+
+
+def normalize_res(res: str | None) -> str:
+    s = str(res or "1080p").strip().lower()
+    if s in ("4k", "uhd", "2160", "2160p"):
+        return "4k"
+    if s in ("720", "720p"):
+        return "720p"
+    return "1080p"
+
 
 def get_cpu_temp() -> float:
     try:
@@ -41,14 +53,58 @@ def _preferred_deck_style() -> str:
     return "1"
 
 
-def _normalize_prio_list(raw_list: list) -> list[dict]:
+def _preferred_deck_res() -> str:
+    if SETTINGS_PATH.exists():
+        try:
+            s = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            return normalize_res(s.get("render_res", "1080p"))
+        except Exception:
+            pass
+    return "1080p"
+
+
+def _normalize_prio_list(raw_list: list, default_res: str = "1080p") -> list[dict]:
     clean: list[dict] = []
     for item in raw_list:
         if isinstance(item, str) and item:
-            clean.append({"track": item, "style": "1"})
+            clean.append({"track": item, "style": "1", "res": normalize_res(default_res)})
         elif isinstance(item, dict) and item.get("track"):
-            clean.append({"track": str(item["track"]), "style": normalize_style(item.get("style", "1"))})
+            clean.append(
+                {
+                    "track": str(item["track"]),
+                    "style": normalize_style(item.get("style", "1")),
+                    "res": normalize_res(item.get("res", default_res)),
+                }
+            )
     return clean
+
+
+def _default_state() -> dict:
+    pref_res = _preferred_deck_res()
+    return {
+        "quota": 0,
+        "style": _preferred_deck_style(),
+        "res": pref_res,
+        "album": "",
+        "priority": [],
+        "cancel": False,
+    }
+
+
+def _load_into_state(state: dict) -> dict:
+    if not QUOTA_FILE.exists():
+        return state
+    try:
+        loaded = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
+        state["quota"] = max(0, int(loaded.get("quota", 0)))
+        state["style"] = normalize_style(loaded.get("style", state["style"]))
+        state["res"] = normalize_res(loaded.get("res", state["res"]))
+        state["album"] = str(loaded.get("album", ""))
+        state["priority"] = _normalize_prio_list(list(loaded.get("priority", [])), default_res=state["res"])
+        state["cancel"] = bool(loaded.get("cancel", False))
+    except Exception:
+        pass
+    return state
 
 
 def _with_lock(fn):
@@ -56,17 +112,7 @@ def _with_lock(fn):
     with LOCK_FILE.open("w", encoding="utf-8") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
-            state = {"quota": 0, "style": _preferred_deck_style(), "album": "", "priority": [], "cancel": False}
-            if QUOTA_FILE.exists():
-                try:
-                    loaded = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
-                    state["quota"] = max(0, int(loaded.get("quota", 0)))
-                    state["style"] = normalize_style(loaded.get("style", state["style"]))
-                    state["album"] = str(loaded.get("album", ""))
-                    state["priority"] = _normalize_prio_list(list(loaded.get("priority", [])))
-                    state["cancel"] = bool(loaded.get("cancel", False))
-                except Exception:
-                    pass
+            state = _load_into_state(_default_state())
             new_state, result = fn(state)
             tmp = QUOTA_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(new_state, indent=2), encoding="utf-8")
@@ -77,27 +123,22 @@ def _with_lock(fn):
 
 
 def get_state() -> dict:
-    state = {"quota": 0, "style": _preferred_deck_style(), "album": "", "priority": [], "cancel": False}
-    if not QUOTA_FILE.exists():
-        return state
-    try:
-        loaded = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
-        state["quota"] = max(0, int(loaded.get("quota", 0)))
-        state["style"] = normalize_style(loaded.get("style", state["style"]))
-        state["album"] = str(loaded.get("album", ""))
-        state["priority"] = _normalize_prio_list(list(loaded.get("priority", [])))
-        state["cancel"] = bool(loaded.get("cancel", False))
-    except Exception:
-        pass
-    return state
+    return _load_into_state(_default_state())
 
 
-def add_quota(count: int = 10, style: str | None = None, album: str | None = None) -> int:
+def add_quota(
+    count: int = 10,
+    style: str | None = None,
+    album: str | None = None,
+    res: str | None = None,
+) -> int:
     chosen_style = normalize_style(style if style is not None else _preferred_deck_style())
+    chosen_res = normalize_res(res if res is not None else _preferred_deck_res())
 
     def _upd(s: dict):
         s["quota"] = max(0, s["quota"]) + max(1, count)
         s["style"] = chosen_style
+        s["res"] = chosen_res
         if album is not None:
             s["album"] = album
         s["cancel"] = False
@@ -106,26 +147,44 @@ def add_quota(count: int = 10, style: str | None = None, album: str | None = Non
     return _with_lock(_upd)
 
 
-def add_priority(track_key: str, style: str = "1") -> int:
+def add_priority(track_key: str, style: str = "1", res: str | None = None) -> int:
     st = normalize_style(style)
+    target_res = normalize_res(res if res is not None else _preferred_deck_res())
 
     def _upd(s: dict):
-        entry = {"track": track_key, "style": st}
-        if track_key and entry not in s["priority"]:
-            s["priority"].append(entry)
+        if track_key:
+            # Falls derselbe Track+Stil schon mit kleinerer Auflösung wartet, direkt in-place upgraden
+            updated = False
+            for item in s["priority"]:
+                if item["track"] == track_key and item["style"] == st:
+                    if RES_RANK[target_res] > RES_RANK[item["res"]]:
+                        item["res"] = target_res
+                    updated = True
+                    break
+            if not updated:
+                s["priority"].append({"track": track_key, "style": st, "res": target_res})
         s["cancel"] = False
         return s, s["quota"] + len(s["priority"])
 
     return _with_lock(_upd)
 
 
-def consume_one(finished_track: str | None = None, finished_style: str | None = None) -> int:
+def consume_one(
+    finished_track: str | None = None,
+    finished_style: str | None = None,
+    finished_res: str | None = None,
+) -> int:
     st = normalize_style(finished_style) if finished_style else None
+    r_norm = normalize_res(finished_res) if finished_res else None
 
     def _upd(s: dict):
         if finished_track:
             for idx, item in enumerate(s["priority"]):
-                if item["track"] == finished_track and (st is None or item["style"] == st):
+                if (
+                    item["track"] == finished_track
+                    and (st is None or item["style"] == st)
+                    and (r_norm is None or item["res"] == r_norm)
+                ):
                     s["priority"].pop(idx)
                     return s, s["quota"] + len(s["priority"])
         s["quota"] = max(0, s["quota"] - 1)
@@ -136,9 +195,15 @@ def consume_one(finished_track: str | None = None, finished_style: str | None = 
     return _with_lock(_upd)
 
 
-def prune_priorities(valid_pairs: set[tuple[str, str]]) -> None:
+def prune_priorities(valid_items: set) -> None:
     def _upd(s: dict):
-        s["priority"] = [it for it in s["priority"] if (it["track"], it["style"]) in valid_pairs]
+        kept = []
+        for it in s["priority"]:
+            t3 = (it["track"], it["style"], it["res"])
+            t2 = (it["track"], it["style"])
+            if t3 in valid_items or t2 in valid_items:
+                kept.append(it)
+        s["priority"] = kept
         return s, None
 
     _with_lock(_upd)
@@ -167,6 +232,7 @@ def read_summary() -> str:
     state = get_state()
     active_tickets = state["quota"] + len(state["priority"])
     st_lbl = STYLE_LABELS.get(state["style"], "(1)")
+    res_lbl = RES_LABELS.get(state.get("res", "1080p"), "1080P")
     temp = get_cpu_temp()
     detail = "STANDBY"
 
@@ -179,10 +245,10 @@ def read_summary() -> str:
             t = json.loads(telem_file.read_text(encoding="utf-8"))
             stage = str(t.get("stage", "IDLE"))
             if stage not in ("", "IDLE") and "frame" in t:
-                reg = str(t.get("glsl", {}).get("regime", ""))[:13]
+                reg = str(t.get("glsl", {}).get("regime", ""))[:22]
                 detail = (
                     f"[{t.get('done', 0):5d}/{t.get('total', 0)}] {t.get('pct', 0.0):5.1f}% | "
-                    f"{t.get('rfps', 0.0):4.2f}fps | ETA {t.get('eta_min', 0.0):4.1f}m | {reg}"
+                    f"{t.get('rfps', 0.0):4.1f}fps | ETA {t.get('eta_min', 0.0):4.1f}m | {reg}"
                 )
                 used_shm = True
             elif stage not in ("", "IDLE"):
@@ -199,7 +265,7 @@ def read_summary() -> str:
         except OSError:
             pass
 
-    return f"BATCH {st_lbl}: {active_tickets} AKTIV | {temp:4.1f}°C | {detail}"
+    return f"BATCH {st_lbl} [{res_lbl}]: {active_tickets} AKTIV | {temp:4.1f}°C | {detail}"
 
 
 def show_toast(text: str, accent: str = "#B8FF1A") -> None:
@@ -224,17 +290,19 @@ def show_toast(text: str, accent: str = "#B8FF1A") -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AIM Render-Kontingent Steuerung")
+    parser = argparse.ArgumentParser(description="AIM Render-Kontingent Steuerung (1080p / 4K)")
     parser.add_argument("action", choices=["add", "stop", "status"], help="Aktion")
     parser.add_argument("count", nargs="?", type=int, default=10, help="Anzahl Tracks")
     parser.add_argument("--style", choices=["1", "2", "constructivist", "ibpv"], default=None)
+    parser.add_argument("--res", choices=["720p", "1080p", "hd", "4k"], default=None, help="Ziel-Auflösung")
     parser.add_argument("--toast", action="store_true")
     args = parser.parse_args()
 
     if args.action == "add":
         st = normalize_style(args.style if args.style else _preferred_deck_style())
-        total = add_quota(args.count, style=st)
-        msg = f"AIM // RENDER +{args.count} [{STYLE_LABELS[st]}] (AKTIV: {total})"
+        rs = normalize_res(args.res if args.res else _preferred_deck_res())
+        total = add_quota(args.count, style=st, res=rs)
+        msg = f"AIM // RENDER +{args.count} [{STYLE_LABELS[st]} @ {RES_LABELS[rs]}] (AKTIV: {total})"
         print(msg)
         if args.toast:
             show_toast(msg, accent="#B8FF1A")

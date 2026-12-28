@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Modul 3: Headless EGL/ModernGL Renderer -> FFmpeg HEVC (60 FPS).
-Unterstützt Stil (1) CONSTRUCT (procrastinatus.glsl) & Stil (2) IBPV (ibpv.glsl),
-flache Album-Ordner, /dev/shm Live-Telemetrie und Wayland-Zero-Copy-Playback.
+Modul 3 (V2): Headless EGL/ModernGL Renderer -> FFmpeg HEVC (60 FPS).
+Unterstützt Stil (1) CONSTRUCT V2 (18 benannte Motive, Bar-Spotlights & Onset-Partikel)
+sowie Stil (2) IBPV (ibpv.glsl), inkl. /dev/shm Live-Telemetrie & Direkt-Motivwahl.
 """
 import argparse
 import os
@@ -21,7 +21,16 @@ if str(ROOT / "src") not in sys.path:
 import moderngl
 import numpy as np
 
-from choreographer import SCENE_NAMES, choreograph_track
+from choreographer import (
+    MOTIF_CATALOG,
+    MOTIF_NAMES,
+    SCENE_NAMES,
+    SPOTLIGHT_MODES,
+    choreograph_track,
+    print_catalog,
+    resolve_motif_name,
+    resolve_spotlight_override,
+)
 from deconstructor import analyze_track
 from ibpv import bind_ibpv_uniforms, load_shader_source
 from library import (
@@ -52,10 +61,115 @@ RESOLUTIONS = {
 }
 SPARK_CHARS = "._-=+*#%@"
 
+MAX_KICK_EV = 8
+MAX_HIHAT_EV = 12
+MAX_CLICK_EV = 32
+MAX_ACID_EV = 8
+
 
 def set_u(prog: moderngl.Program, name: str, value) -> None:
     if name in prog:
         prog[name].value = value
+
+
+def set_u_vec4_array(prog: moderngl.Program, name: str, arr_f4: np.ndarray) -> None:
+    if name in prog:
+        u = prog[name]
+        n = u.array_length
+        buf = np.ascontiguousarray(arr_f4[:n], dtype=np.float32).tobytes()
+        u.write(buf)
+
+
+def compute_bar_phase(bar_starts: np.ndarray, total_frames: int, bpm: float, fps: int) -> np.ndarray:
+    """Erzeugt eine kontinuierliche Takt-Phase [0.0 .. 1.0) pro 4/4-Bar."""
+    frames_per_bar = max(16.0, (60.0 / max(60.0, bpm)) * 4.0 * fps)
+    if bar_starts is None or len(bar_starts) < 2:
+        return (np.mod(np.arange(total_frames, dtype=np.float32), frames_per_bar) / frames_per_bar).astype(np.float32)
+
+    bs = bar_starts.astype(np.float64)
+    bar_nums = np.arange(len(bs), dtype=np.float64)
+
+    # Extrapolation vor dem ersten und nach dem letzten Downbeat
+    lead_bars = bs[0] / frames_per_bar
+    tail_bars = (total_frames - bs[-1]) / frames_per_bar
+    xp = np.concatenate(([0.0], bs, [float(total_frames)])) if bs[0] > 0 else np.concatenate((bs, [float(total_frames)]))
+    fp = (
+        np.concatenate(([-lead_bars], bar_nums, [bar_nums[-1] + tail_bars]))
+        if bs[0] > 0
+        else np.concatenate((bar_nums, [bar_nums[-1] + tail_bars]))
+    )
+
+    cont_bar = np.interp(np.arange(total_frames, dtype=np.float64), xp, fp)
+    return np.mod(cont_bar, 1.0).astype(np.float32)
+
+
+def prepare_weighted_events(
+    events: np.ndarray | None,
+    focus_col: np.ndarray,
+    fps: int,
+    total_frames: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Gewichtet die Stärke jedes Sound-Hits mit dem zum Trefferzeitpunkt aktiven Spotlight-Fokus."""
+    if events is None or len(events) == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros(0, dtype=np.float32)
+    ev = events.astype(np.float32)
+    hit_frames = np.clip(np.round(ev[:, 0] * fps).astype(np.int32), 0, max(0, total_frames - 1))
+    eff_strength = ev[:, 1] * focus_col[hit_frames]
+    return ev, eff_strength.astype(np.float32)
+
+
+def pack_recent_events(
+    events: np.ndarray,
+    eff_strength: np.ndarray,
+    t_sec: float,
+    max_slots: int,
+    max_age: float,
+) -> np.ndarray:
+    """
+    Packt die jüngsten aktiven Sound-Einschläge als (max_slots, 4) float32-Array:
+    vec4(age_sec, eff_strength, hit_seed, hit_index). Leere Slots haben age_sec = -1.0.
+    """
+    out = np.zeros((max_slots, 4), dtype=np.float32)
+    out[:, 0] = -1.0
+    if len(events) == 0:
+        return out
+
+    times = events[:, 0]
+    hi = int(np.searchsorted(times, t_sec, side="right"))
+    slot = 0
+    for idx in range(hi - 1, -1, -1):
+        age = t_sec - float(times[idx])
+        if age > max_age:
+            break
+        st = float(eff_strength[idx])
+        if st <= 0.035:
+            continue
+        out[slot, 0] = age
+        out[slot, 1] = st
+        out[slot, 2] = float(events[idx, 2])
+        out[slot, 3] = float(idx % 2048)
+        slot += 1
+        if slot >= max_slots:
+            break
+    return out
+
+
+def make_slice_tag(
+    start_sec: float,
+    duration_sec: float,
+    is_partial: bool,
+    motif_override: str | None = None,
+    spotlight_override: str | None = None,
+) -> str:
+    tag = f"_{int(start_sec)}s-{int(start_sec + duration_sec)}s" if is_partial else "_FULL"
+    if motif_override:
+        m_name = resolve_motif_name(motif_override)["name"]
+        tag += f"_{m_name}"
+    if spotlight_override and spotlight_override.strip().upper() != "AUTO":
+        sp_idx = resolve_spotlight_override(spotlight_override)
+        if sp_idx is not None:
+            tag += f"_{SPOTLIGHT_MODES[sp_idx][1].replace('+', '')}"
+    return tag
 
 
 def build_output_path(
@@ -64,9 +178,11 @@ def build_output_path(
     style_id: str,
     start_sec: float,
     duration_sec: float,
+    motif_override: str | None = None,
+    spotlight_override: str | None = None,
 ) -> Path:
     is_slice = start_sec > 0.0 or duration_sec > 0.0
-    slice_tag = f"_{int(start_sec)}s-{int(start_sec + duration_sec)}s" if is_slice else "_FULL"
+    slice_tag = make_slice_tag(start_sec, duration_sec, is_slice, motif_override, spotlight_override)
     return RENDERS / render_filename(audio_path.stem, res_key, style_id, slice_tag)
 
 
@@ -79,18 +195,41 @@ def render_track(
     preset: str = "ultrafast",
     style: str = "1",
     overwrite: bool = False,
+    motif_override: str | None = None,
+    motifs_filter: str | None = None,
+    spotlight_override: str | None = None,
+    target_bars: int = 16,
+    force_dsp: bool = False,
+    force_choreo: bool = False,
 ) -> Path:
     audio_path, _album = resolve_audio_input(str(track_input))
     style_id = normalize_style(style)
     RENDERS.mkdir(parents=True, exist_ok=True)
 
-    expected_out = build_output_path(audio_path, res_key, style_id, start_sec, duration_sec)
-    if expected_out.exists() and not overwrite and start_sec == 0.0 and duration_sec == 0.0:
+    is_standard_full = (
+        start_sec == 0.0
+        and duration_sec == 0.0
+        and not motif_override
+        and not motifs_filter
+        and not spotlight_override
+    )
+    expected_out = build_output_path(
+        audio_path, res_key, style_id, start_sec, duration_sec, motif_override, spotlight_override
+    )
+    if expected_out.exists() and not overwrite and is_standard_full:
         print(f"[SKIP] Master existiert bereits: {expected_out.name} (--overwrite zum Neu-Rendern)")
         return expected_out
 
-    npz_path = analyze_track(audio_path, force=False)
-    choreo_path = choreograph_track(npz_path, force=False)
+    npz_path = analyze_track(audio_path, force=force_dsp)
+    # Bei reinem Einzel-Motiv-Test (--motif) bestehenden Full-Choreo-Cache nicht überschreiben
+    choreo_spot = spotlight_override if not motif_override else None
+    choreo_path = choreograph_track(
+        npz_path,
+        force=force_choreo,
+        motifs_filter=motifs_filter,
+        spotlight_override=choreo_spot,
+        target_bars=target_bars,
+    )
 
     audio_data = dict(np.load(npz_path, allow_pickle=False))
     choreo_data = dict(np.load(choreo_path, allow_pickle=False))
@@ -108,24 +247,98 @@ def render_track(
     n_render = end_frame - start_frame
     actual_start = start_frame / fps
     actual_dur = n_render / fps
+    is_partial = (start_frame > 0) or (end_frame < total_frames)
 
-    slice_tag = (
-        f"_{int(actual_start)}s-{int(actual_start + actual_dur)}s"
-        if (start_frame > 0 or end_frame < total_frames)
-        else "_FULL"
-    )
+    slice_tag = make_slice_tag(actual_start, actual_dur, is_partial, motif_override, spotlight_override)
     out_name = render_filename(audio_path.stem, res_key, style_id, slice_tag)
     out_path = RENDERS / out_name
     tmp_path = RENDERS / out_name.replace(".mp4", ".part.mp4")
 
     frag_src = load_shader_source(style_id)
-    style_tag = "IBPV" if style_id == STYLE_IBPV else "CONSTRUCT"
+    style_tag = "IBPV" if style_id == STYLE_IBPV else "CONSTRUCT_V2"
+
+    # Basis-Kanäle & V2-Einzelspuren laden
+    sub = audio_data["sub_pressure"].astype(np.float32)
+    low = audio_data["low_pulse"].astype(np.float32)
+    mid = audio_data["acid_mid"].astype(np.float32)
+    high = audio_data["high_air"].astype(np.float32)
+    kick = audio_data["kick_gate"].astype(np.float32)
+    glitch = audio_data["micro_glitch"].astype(np.float32)
+    tension = audio_data["lookahead_tension"].astype(np.float32)
+    centroid = audio_data["spectral_centroid"].astype(np.float32)
+    rms = audio_data["rms"].astype(np.float32)
+    spec_raw = audio_data["spec_128"]
+
+    ch_kick = audio_data.get("ch_kick", kick).astype(np.float32)
+    ch_hihat = audio_data.get("ch_hihat", glitch).astype(np.float32)
+    ch_click = audio_data.get("ch_click", glitch).astype(np.float32)
+    ch_acid = audio_data.get("ch_acid", mid).astype(np.float32)
+    bpm = float(audio_data.get("bpm", choreo_data.get("bpm", 126.0)))
+    bar_index = audio_data.get("bar_index", np.arange(total_frames, dtype=np.int32) // (fps * 2))
+    bar_starts = audio_data.get("bar_starts", np.arange(0, total_frames, fps * 2, dtype=np.int32))
+    bar_phase = compute_bar_phase(bar_starts, total_frames, bpm, fps)
+
+    scene_w = choreo_data["scene_weights"].astype(np.float32).copy()
+    scene_id = choreo_data["scene_id"].astype(np.int32).copy()
+    variant = choreo_data["variant"].astype(np.float32).copy()
+    complexity = choreo_data["complexity"].astype(np.float32)
+    asymmetry = choreo_data["asymmetry"].astype(np.float32)
+    feedback = choreo_data["feedback"].astype(np.float32)
+    beat_step = choreo_data["beat_step"].astype(np.float32)
+    glitch_step = choreo_data["glitch_step"].astype(np.float32)
+    phase = choreo_data["phase"].astype(np.float32)
+    invert = choreo_data["invert_strobe"].astype(np.float32).copy()
+
+    motif_id = choreo_data.get("motif_id", scene_id * 3 + variant.astype(np.int32)).astype(np.int32).copy()
+    spotlight_id = choreo_data.get("spotlight_id", np.zeros(total_frames, dtype=np.int32)).astype(np.int32).copy()
+    focus_w = choreo_data.get("focus_weights", np.ones((total_frames, 4), dtype=np.float32)).astype(np.float32).copy()
+
+    # In-Memory Override für gezielte Motiv-/Spotlight-Tests ohne NPU-Neulauf
+    if motif_override:
+        m_info = resolve_motif_name(motif_override)
+        m_idx = int(m_info["id"])
+        leg_reg, leg_var = m_info["legacy"]
+        motif_id[:] = m_idx
+        scene_id[:] = leg_reg
+        variant[:] = float(leg_var)
+        scene_w[:] = 0.0
+        scene_w[:, leg_reg] = 1.0
+        if m_idx >= 12:
+            invert[:] = 0.0
+        if not spotlight_override:
+            def_spot = int(m_info["spots"][0])
+            spotlight_id[:] = def_spot
+            focus_w[:] = np.array(SPOTLIGHT_MODES[def_spot][2], dtype=np.float32)
+
+    if spotlight_override:
+        sp_idx = resolve_spotlight_override(spotlight_override)
+        if sp_idx is not None:
+            spotlight_id[:] = sp_idx
+            focus_w[:] = np.array(SPOTLIGHT_MODES[sp_idx][2], dtype=np.float32)
+
+    # In FROST_DROPS (17) im Duo-Modus (5: K+CLK) auch die 4-spaltigen Acid-Punktmatrizen zulassen
+    eff_focus = focus_w.copy()
+    frost_duo_mask = (motif_id == 17) & (spotlight_id == 5)
+    if np.any(frost_duo_mask):
+        eff_focus[frost_duo_mask, 3] = np.maximum(eff_focus[frost_duo_mask, 3], eff_focus[frost_duo_mask, 2])
+
+    kick_ev, kick_eff = prepare_weighted_events(choreo_data.get("kick_events"), eff_focus[:, 0], fps, total_frames)
+    hihat_ev, hihat_eff = prepare_weighted_events(choreo_data.get("hihat_events"), eff_focus[:, 1], fps, total_frames)
+    click_ev, click_eff = prepare_weighted_events(choreo_data.get("click_events"), eff_focus[:, 2], fps, total_frames)
+    acid_ev, acid_eff = prepare_weighted_events(choreo_data.get("acid_events"), eff_focus[:, 3], fps, total_frames)
+
+    win_hop = int(choreo_data.get("win_hop", 30))
+    top4_logits = choreo_data.get("top4_logits")
+    svd_6d = choreo_data.get("svd_6d")
+    novelty_w = choreo_data.get("novelty_w")
 
     print(f"\n=== RENDER START [{style_tag}]: {audio_path.name} ===")
     print(
-        f"Auflösung: {width}x{height} @ {fps} FPS | "
+        f"Auflösung: {width}x{height} @ {fps} FPS | BPM: {bpm:.1f} | "
         f"Abschnitt: {actual_start:.1f}s .. {actual_start + actual_dur:.1f}s ({n_render} Frames)"
     )
+    if motif_override or spotlight_override:
+        print(f"Override:  motif={motif_override or 'AUTO'} | spotlight={spotlight_override or 'AUTO'}")
     print(f"Ziel:      {out_path.name}")
 
     ctx = moderngl.create_standalone_context(backend="egl")
@@ -148,7 +361,7 @@ def render_track(
         fb.use()
         ctx.clear(0.0, 0.0, 0.0, 1.0)
 
-    spec_u8 = np.clip(audio_data["spec_128"].astype(np.float32) * 255.0, 0, 255).astype(np.uint8)
+    spec_u8 = np.clip(spec_raw.astype(np.float32) * 255.0, 0, 255).astype(np.uint8)
     spec_padded = np.pad(spec_u8, ((63, 0), (0, 0)), mode="constant")
     spec_tex = ctx.texture((128, 64), 1, dtype="f1")
     spec_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
@@ -163,6 +376,7 @@ def render_track(
     set_u(prog, "u_res", (float(width), float(height)))
     set_u(prog, "u_seed", track_seed)
     set_u(prog, "u_accent", (float(accent[0]), float(accent[1]), float(accent[2])))
+    set_u(prog, "u_bpm", float(bpm))
 
     ffmpeg_cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -184,39 +398,14 @@ def render_track(
 
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
 
-    sub = audio_data["sub_pressure"]
-    low = audio_data["low_pulse"]
-    mid = audio_data["acid_mid"]
-    high = audio_data["high_air"]
-    kick = audio_data["kick_gate"]
-    glitch = audio_data["micro_glitch"]
-    tension = audio_data["lookahead_tension"]
-    centroid = audio_data["spectral_centroid"]
-
-    scene_w = choreo_data["scene_weights"]
-    scene_id = choreo_data["scene_id"]
-    variant = choreo_data["variant"]
-    complexity = choreo_data["complexity"]
-    asymmetry = choreo_data["asymmetry"]
-    feedback = choreo_data["feedback"]
-    beat_step = choreo_data["beat_step"]
-    glitch_step = choreo_data["glitch_step"]
-    phase = choreo_data["phase"]
-    invert = choreo_data["invert_strobe"]
-    rms = audio_data["rms"]
-    spec_raw = audio_data["spec_128"]
-    win_hop = int(choreo_data.get("win_hop", 30))
-    top4_logits = choreo_data.get("top4_logits")
-    svd_6d = choreo_data.get("svd_6d")
-    novelty_w = choreo_data.get("novelty_w")
-
     emit_log(f"v3d_egl[{style_tag}]: {width}x{height}@{fps} -> libx265(crf={crf}) pipe opened")
     last_telem_t = 0.0
-    last_logged_scene = -1
+    last_logged_key = ""
     last_stream_log_t = time.perf_counter()
     last_win_logged = -1
     last_b_step = -1
     last_g_step = -1
+    prev_rendered_motif = -1
 
     warmup_start = max(0, start_frame - 30)
     t0 = time.perf_counter()
@@ -225,18 +414,30 @@ def render_track(
     try:
         for f in range(warmup_start, end_frame):
             target_fbo = fbo_a if ping else fbo_b
+            prev_fbo = fbo_b if ping else fbo_a
             prev_tex = tex_b if ping else tex_a
             ping = not ping
 
-            target_fbo.use()
+            t_sec = float(f / fps)
             sw = scene_w[f]
+            cur_motif = int(np.clip(motif_id[f], 0, len(MOTIF_CATALOG) - 1))
+            cur_spot = int(np.clip(spotlight_id[f], 0, len(SPOTLIGHT_MODES) - 1))
+            fw = eff_focus[f]
+
+            # Bei hartem Motivwechsel auf dem Downbeat alten Feedback-Buffer leeren
+            if style_id != STYLE_IBPV and prev_rendered_motif != -1 and cur_motif != prev_rendered_motif:
+                prev_fbo.use()
+                ctx.clear(0.0, 0.0, 0.0, 1.0)
+            prev_rendered_motif = cur_motif
+
+            target_fbo.use()
 
             if style_id == STYLE_IBPV:
                 bind_ibpv_uniforms(
                     prog,
                     width,
                     height,
-                    f / fps,
+                    t_sec,
                     sw,
                     int(variant[f]),
                     sub[f],
@@ -263,8 +464,18 @@ def render_track(
                 spec_tex.use(location=0)
                 prev_tex.use(location=1)
 
-                set_u(prog, "u_time", float(f / fps))
+                raw_ch = (float(ch_kick[f]), float(ch_hihat[f]), float(ch_click[f]), float(ch_acid[f]))
+                foc_vec = (float(fw[0]), float(fw[1]), float(fw[2]), float(fw[3]))
+                foc_ch = (
+                    raw_ch[0] * foc_vec[0],
+                    raw_ch[1] * foc_vec[1],
+                    raw_ch[2] * foc_vec[2],
+                    raw_ch[3] * foc_vec[3],
+                )
+
+                set_u(prog, "u_time", t_sec)
                 set_u(prog, "u_phase", float(phase[f]))
+                set_u(prog, "u_bar_phase", float(bar_phase[f]))
                 set_u(prog, "u_sub", float(sub[f]))
                 set_u(prog, "u_low", float(low[f]))
                 set_u(prog, "u_mid", float(mid[f]))
@@ -276,12 +487,24 @@ def render_track(
 
                 set_u(prog, "u_scene", (float(sw[0]), float(sw[1]), float(sw[2]), float(sw[3])))
                 set_u(prog, "u_variant", float(variant[f]))
+                set_u(prog, "u_motif_id", cur_motif)
+                set_u(prog, "u_spotlight_id", cur_spot)
+                set_u(prog, "u_focus", foc_vec)
+                set_u(prog, "u_channels", raw_ch)
+                set_u(prog, "u_channels_focused", foc_ch)
+
                 set_u(prog, "u_complexity", float(complexity[f]))
                 set_u(prog, "u_asymmetry", float(asymmetry[f]))
                 set_u(prog, "u_feedback", float(feedback[f]))
                 set_u(prog, "u_invert", float(invert[f]))
                 set_u(prog, "u_beat_step", float(beat_step[f]))
                 set_u(prog, "u_glitch_step", float(glitch_step[f]))
+
+                # Diskrete Event-Arrays für V2-Motive (Partikel-Kurven, Sichelringe, Nadeln & Tusche-Tropfen)
+                set_u_vec4_array(prog, "u_kick_ev", pack_recent_events(kick_ev, kick_eff, t_sec, MAX_KICK_EV, 2.2))
+                set_u_vec4_array(prog, "u_hihat_ev", pack_recent_events(hihat_ev, hihat_eff, t_sec, MAX_HIHAT_EV, 0.85))
+                set_u_vec4_array(prog, "u_click_ev", pack_recent_events(click_ev, click_eff, t_sec, MAX_CLICK_EV, 3.6))
+                set_u_vec4_array(prog, "u_acid_ev", pack_recent_events(acid_ev, acid_eff, t_sec, MAX_ACID_EV, 3.0))
 
             vao.render(moderngl.TRIANGLE_STRIP)
 
@@ -293,6 +516,15 @@ def render_track(
                 done = f - start_frame + 1
                 cur_sc = int(scene_id[f])
                 cur_var = int(variant[f])
+                cur_bar = int(bar_index[f]) if f < len(bar_index) else 0
+                m_name = MOTIF_NAMES[cur_motif]
+                sp_name, sp_short, _ = SPOTLIGHT_MODES[cur_spot]
+                reg_label = (
+                    f"{SCENE_NAMES[cur_sc]}#v{cur_var}"
+                    if style_id == STYLE_IBPV
+                    else f"{m_name}[{sp_short}]"
+                )
+
                 w_idx = f // max(1, win_hop)
                 nov_val = (
                     float(novelty_w[min(len(novelty_w) - 1, w_idx)])
@@ -303,12 +535,12 @@ def render_track(
                 cur_g_step = int(glitch_step[f])
                 now_log = time.perf_counter()
 
-                if cur_sc != last_logged_scene:
-                    emit_log(f"cut @{f / fps:6.2f}s -> {SCENE_NAMES[cur_sc]}#v{cur_var} (d_cos={nov_val:.3f})")
-                    last_logged_scene = cur_sc
+                if reg_label != last_logged_key:
+                    emit_log(f"bar #{cur_bar:03d} @{t_sec:6.2f}s -> {reg_label} (d_cos={nov_val:.3f})")
+                    last_logged_key = reg_label
                     last_stream_log_t = now_log
                 elif invert[f] > 0.5 and (now_log - last_stream_log_t >= 1.0):
-                    emit_log(f"strobe @{f / fps:6.2f}s :: 2f polarity invert (d_kick={kick[f]:.2f})")
+                    emit_log(f"strobe @{t_sec:6.2f}s :: 2f polarity invert (d_kick={ch_kick[f]:.2f})")
                     last_stream_log_t = now_log
                 elif now_log - last_stream_log_t >= 3.0:
                     el_s = max(now_log - t0, 1e-3)
@@ -319,18 +551,18 @@ def render_track(
                             else 0.0
                         )
                         emit_log(
-                            f"npu_tile #{w_idx:04d} @{f / fps:6.2f}s :: "
-                            f"d_cos={nov_val:.3f} svd1={svd0:+.2f} asym={asymmetry[f]:.2f}"
+                            f"npu_tile #{w_idx:04d} bar={cur_bar:03d} :: "
+                            f"d_cos={nov_val:.3f} svd1={svd0:+.2f} {reg_label}"
                         )
                     elif cur_b_step > last_b_step:
                         emit_log(
-                            f"dsp_kick #{cur_b_step:04d} @{f / fps:6.2f}s :: "
-                            f"sub={sub[f]:.2f} d_kick={kick[f]:.2f} fb={feedback[f]:.2f}"
+                            f"dsp_kick #{cur_b_step:04d} @{t_sec:6.2f}s :: "
+                            f"k={ch_kick[f]:.2f} h={ch_hihat[f]:.2f} c={ch_click[f]:.2f} a={ch_acid[f]:.2f}"
                         )
                     elif cur_g_step > last_g_step:
                         emit_log(
-                            f"dsp_shear #{cur_g_step:04d} @{f / fps:6.2f}s :: "
-                            f"d_glitch={glitch[f]:.2f} cplx={complexity[f]:.2f}"
+                            f"dsp_focus #{cur_g_step:04d} @{t_sec:6.2f}s :: "
+                            f"spot={sp_short} cplx={complexity[f]:.2f}"
                         )
                     else:
                         emit_log(
@@ -372,7 +604,7 @@ def render_track(
                         frame=int(f),
                         done=int(done),
                         total=int(n_render),
-                        t_sec=round(f / fps, 2),
+                        t_sec=round(t_sec, 2),
                         rfps=round(cur_fps, 2),
                         eta_min=round(eta_m, 1),
                         res=f"{width}x{height}",
@@ -386,7 +618,10 @@ def render_track(
                             "mid": round(float(mid[f]), 3),
                             "air": round(float(high[f]), 3),
                             "cent": round(float(centroid[f]), 3),
-                            "kick": round(float(kick[f]), 3),
+                            "kick": round(float(ch_kick[f]), 3),
+                            "hihat": round(float(ch_hihat[f]), 3),
+                            "click": round(float(ch_click[f]), 3),
+                            "acid": round(float(ch_acid[f]), 3),
                             "glitch": round(float(glitch[f]), 3),
                             "ahead": round(float(tension[f]), 3),
                         },
@@ -397,14 +632,21 @@ def render_track(
                             "nov": round(nov_val, 3),
                         },
                         glsl={
-                            "regime": f"{SCENE_NAMES[cur_sc]}#v{cur_var}",
+                            "regime": reg_label,
+                            "motif": m_name,
+                            "motif_id": cur_motif,
+                            "spotlight": sp_name,
+                            "spotlight_short": sp_short,
+                            "focus": [round(float(x), 2) for x in fw],
+                            "bar": cur_bar,
+                            "bpm": round(bpm, 1),
                             "weights": [round(float(x), 2) for x in sw],
                             "cplx": round(float(complexity[f]), 2),
                             "asym": round(float(asymmetry[f]), 3),
                             "fb": round(float(feedback[f]), 3),
                             "seed": round(track_seed, 2),
-                            "b_step": int(beat_step[f]),
-                            "g_step": int(glitch_step[f]),
+                            "b_step": cur_b_step,
+                            "g_step": cur_g_step,
                             "phase": round(float(phase[f]), 1),
                             "inv": int(invert[f] > 0.5),
                         },
@@ -415,10 +657,9 @@ def render_track(
                     rfps = done / max(elapsed, 1e-3)
                     eta_min = ((n_render - done) / max(rfps, 1e-3)) / 60.0
                     pct = 100.0 * done / n_render
-                    reg_label = f"{SCENE_NAMES[int(scene_id[f])]}#v{int(variant[f])}"
                     line = (
                         f"[{done:5d}/{n_render}] {pct:5.1f}% | "
-                        f"{rfps:5.1f} FPS | ETA {eta_min:5.1f}m | {reg_label:<23}"
+                        f"{rfps:5.1f} FPS | ETA {eta_min:5.1f}m | B{cur_bar:03d} {reg_label:<25}"
                     )
                     status_file = ROOT / "cache" / "render_status.txt"
                     status_file.write_text(
@@ -461,8 +702,8 @@ def render_track(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AIM Constructivist & IBPV 60-FPS GPU/HEVC Renderer")
-    parser.add_argument("query", help="Pfad, 'Album/Datei', Teilname (z.B. 'Chatter') oder 'all'")
+    parser = argparse.ArgumentParser(description="AIM V2 Constructivist & IBPV 60-FPS GPU/HEVC Renderer")
+    parser.add_argument("query", nargs="?", default=None, help="Pfad, 'Album/Datei', Teilname oder 'all'")
     parser.add_argument("--res", choices=list(RESOLUTIONS.keys()), default="1080p", help="720p, 1080p oder 4k")
     parser.add_argument("--start", type=float, default=0.0, help="Startzeit in Sekunden")
     parser.add_argument("--duration", type=float, default=0.0, help="Dauer in Sekunden (0 = ganzer Track)")
@@ -471,8 +712,22 @@ def main() -> None:
     parser.add_argument("--overwrite", action="store_true", help="Vorhandene Master-Videos überschreiben")
     parser.add_argument("--move-inbox", action="store_true", help="Fertige Tracks inkl. Album-Ordner nach library verschieben")
     parser.add_argument("--play", action="store_true", help="Direkt nach dem Rendern im Vollbild abspielen")
-    parser.add_argument("--style", default="1", choices=["1", "2", "constructivist", "ibpv"], help="1=Constructivist, 2=IBPV")
+    parser.add_argument("--style", default="1", choices=["1", "2", "constructivist", "ibpv"], help="1=Constructivist V2, 2=IBPV")
+    parser.add_argument("--list-motifs", action="store_true", help="Alle 18 benannten Motive & Spotlights auflisten")
+    parser.add_argument("--motif", default=None, help="Einzelnes Motiv gezielt erzwingen (z.B. GYRO_SPIKE, FROST_DROPS)")
+    parser.add_argument("--motifs", default=None, help="Motiv-Pool für Choreograf ('all', 'v1', 'v2' oder Kommaliste)")
+    parser.add_argument("--spotlight", default=None, help="Audio-Fokus erzwingen (z.B. FOCUS_CLICK, DUO_KICK_HIHAT)")
+    parser.add_argument("--bars", type=int, default=16, help="Ziel-Blocklänge in Bars für Fokus-/Motivwechsel")
+    parser.add_argument("--force-dsp", action="store_true", help="DSP-Blueprint (.npz) neu berechnen")
+    parser.add_argument("--force-choreo", action="store_true", help="Choreografie (.choreo.npz) neu berechnen")
     args = parser.parse_args()
+
+    if args.list_motifs:
+        print_catalog()
+        return
+
+    if not args.query:
+        parser.error("Bitte einen Track-Namen/Pfad, 'all' oder '--list-motifs' angeben.")
 
     is_batch = args.query.strip().lower() == "all"
     if is_batch:
@@ -502,10 +757,16 @@ def main() -> None:
                 preset=args.preset,
                 style=args.style,
                 overwrite=args.overwrite,
+                motif_override=args.motif,
+                motifs_filter=args.motifs,
+                spotlight_override=args.spotlight,
+                target_bars=args.bars,
+                force_dsp=args.force_dsp,
+                force_choreo=args.force_choreo,
             )
             rendered_videos.append(out_video)
 
-            if args.move_inbox and args.start == 0.0 and args.duration == 0.0:
+            if args.move_inbox and args.start == 0.0 and args.duration == 0.0 and not args.motif:
                 moved = move_from_inbox(track)
                 if moved != track:
                     print(f"[LIBRARY] Verschoben nach: {moved}")

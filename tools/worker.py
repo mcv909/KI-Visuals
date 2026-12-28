@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-AIM // QUOTA-, FOLDER- & STYLE-AWARE 4K WORKER (HARDENED)
-Inkl. Single-Instance-Lock, 3.5-GB-Speicherplatzwächter & Schutz gegen Endlos-Crash-Schleifen.
+AIM // QUOTA-, FOLDER-, RES- & STYLE-AWARE WORKER (1080P / 4K HARDENED)
+Inkl. Single-Instance-Lock, 3.5-GB-Speicherplatzwächter, 1080p->4K-Upgrade-Cleanup
+& Schutz gegen Endlos-Crash-Schleifen.
 """
 import argparse
 import fcntl
@@ -18,7 +19,17 @@ for extra in (ROOT / "src", ROOT / "tools"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
-from batch import clear_cancel, consume_one, get_cpu_temp, get_state, prune_priorities, stop_all
+from batch import (
+    RES_LABELS,
+    RES_RANK,
+    clear_cancel,
+    consume_one,
+    get_cpu_temp,
+    get_state,
+    normalize_res,
+    prune_priorities,
+    stop_all,
+)
 from library import (
     CACHE,
     RENDERS,
@@ -33,7 +44,8 @@ from telemetry import emit_log, update_telemetry
 
 STATUS_FILE = CACHE / "render_status.txt"
 WORKER_LOCK = CACHE / "aim_worker_instance.lock"
-PYTHON_BIN = ROOT / ".venv" / "bin" / "python"
+_VENV_PY = ROOT / ".venv" / "bin" / "python"
+PYTHON_BIN = _VENV_PY if _VENV_PY.exists() else Path(sys.executable)
 RENDERER_SCRIPT = ROOT / "src" / "renderer.py"
 
 ACTIVITY_FILE = Path(f"/tmp/aim_last_activity_{os.getuid()}")
@@ -128,13 +140,30 @@ def cleanup_corrupt_renders() -> None:
             mp4.unlink(missing_ok=True)
 
 
-def find_pending_by_style(res_key: str, style: str) -> list[tuple[Path, str, str]]:
-    pending: list[tuple[Path, str, str]] = []
-    for p, album, rel_key in iter_audio_entries():
-        out_file = RENDERS / render_filename(p.stem, res_key, style, "_FULL")
-        if not out_file.exists():
-            pending.append((p, album, rel_key))
-    return pending
+def highest_existing_rank(stem: str, style: str) -> int:
+    """Liefert den höchsten vorhandenen Auflösungs-Rang (0=keins, 1=720p, 2=1080p, 3=4k)."""
+    if not RENDERS.exists():
+        return 0
+    for rk in ("4k", "1080p", "720p"):
+        candidate = RENDERS / render_filename(stem, rk, style, "_FULL")
+        if candidate.exists():
+            return RES_RANK[rk]
+    return 0
+
+
+def cleanup_lower_res_masters(stem: str, style: str, new_res: str) -> None:
+    """Löscht nach erfolgreichem Upgrade (z.B. auf 4K) ersetzte 1080p/720p-Dateien desselben Stils."""
+    new_Master = RENDERS / render_filename(stem, new_res, style, "_FULL")
+    if not new_Master.exists():
+        return
+    target_rank = RES_RANK[new_res]
+    for rk, r_val in RES_RANK.items():
+        if r_val < target_rank:
+            old_file = RENDERS / render_filename(stem, rk, style, "_FULL")
+            if old_file.exists():
+                old_file.unlink(missing_ok=True)
+                print(f"[UPGRADE-CLEANUP] Ersetzte Datei entfernt: {old_file.name} -> {new_res.upper()}", flush=True)
+                emit_log(f"upgrade: replaced {rk} -> {new_res.upper()} ({stem[:24]})")
 
 
 def run_single_render(
@@ -143,13 +172,15 @@ def run_single_render(
     style: str,
     res_key: str,
     active_tickets: int,
-    total_open: int,
     max_temp: float,
 ) -> bool:
     st_lbl = STYLE_LABELS.get(style, "(1)")
+    res_lbl = RES_LABELS.get(res_key, res_key.upper())
+    stem = track_path.stem
+
     write_status(
-        f"{track_path.name} [{st_lbl}] (Queue: {active_tickets} | Frei: {free_disk_gb():.1f}GB)",
-        f"Starte {res_key.upper()} {st_lbl} ({get_cpu_temp():.1f}°C)...",
+        f"{track_path.name} [{st_lbl} @ {res_lbl}] (Queue: {active_tickets} | Frei: {free_disk_gb():.1f}GB)",
+        f"Starte {res_lbl} {st_lbl} ({get_cpu_temp():.1f}°C)...",
     )
     cmd = [
         "nice", "-n", "15",
@@ -159,7 +190,7 @@ def run_single_render(
         "--style", style,
         "--move-inbox",
     ]
-    print(f"[WORKER] Starte {res_key.upper()} {st_lbl}: {track_path} (Frei: {free_disk_gb():.1f} GB)", flush=True)
+    print(f"[WORKER] Starte {res_lbl} {st_lbl}: {track_path} (Frei: {free_disk_gb():.1f} GB)", flush=True)
     proc = subprocess.Popen(cmd, start_new_session=True)
     paused = False
     thermal_pause = False
@@ -206,10 +237,10 @@ def run_single_render(
 
     touch_activity()
     if proc.returncode == 0:
-        consume_one(ticket_key, style)
+        cleanup_lower_res_masters(stem, style, res_key)
+        consume_one(ticket_key, style, res_key)
         return True
 
-    # Vor dem Löschen der .part.mp4 freien Speicher messen -> erkennt Plattenüberlauf sicher!
     rem_gb_at_crash = free_disk_gb()
     cleanup_corrupt_renders()
 
@@ -220,8 +251,7 @@ def run_single_render(
         write_status("SPEICHERPLATZ ERSCHÖPFT", msg)
         update_telemetry(stage="IDLE", detail=msg)
     else:
-        # Einzelner Track-Fehler bei genug Speicherplatz -> Ticket überspringen, damit Queue weiterläuft!
-        consume_one(ticket_key, style)
+        consume_one(ticket_key, style, res_key)
         msg = f"ÜBERSPRINGE FEHLERHAFTEN TRACK (Code {proc.returncode}): {track_path.name[:26]}"
         emit_log(f"WARN: {msg}")
         write_status("TRACK-FEHLER ÜBERSPRUNGEN", msg)
@@ -232,8 +262,8 @@ def run_single_render(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--res", choices=["720p", "1080p", "4k"], default="4k")
+    parser = argparse.ArgumentParser(description="AIM 1080p/4K Auto-Render Worker")
+    parser.add_argument("--res", choices=["720p", "1080p", "4k"], default="1080p", help="Fallback-Auflösung")
     parser.add_argument("--idle-minutes", type=float, default=15.0)
     parser.add_argument("--max-temp", type=float, default=78.0)
     args = parser.parse_args()
@@ -259,38 +289,55 @@ def main() -> None:
             touch_activity()
             ASLEEP_FLAG.unlink(missing_ok=True)
 
-        pend_s1 = find_pending_by_style(args.res, STYLE_CONSTRUCT)
-        pend_s2 = find_pending_by_style(args.res, STYLE_IBPV)
-        map_by_style: dict[str, dict[str, tuple[Path, str, str]]] = {STYLE_CONSTRUCT: {}, STYLE_IBPV: {}}
-        valid_pairs: set[tuple[str, str]] = set()
-
-        for st_id, plist in ((STYLE_CONSTRUCT, pend_s1), (STYLE_IBPV, pend_s2)):
-            for p, alb, rk in plist:
-                for alias in (rk, p.name, p.stem):
-                    map_by_style[st_id].setdefault(alias, (p, alb, rk))
-                    valid_pairs.add((alias, st_id))
-
-        prune_priorities(valid_pairs)
-
+        entries = iter_audio_entries()
         st = get_state()
         if st["cancel"]:
             clear_cancel()
 
+        batch_res = normalize_res(st.get("res") or args.res)
+        batch_rank = RES_RANK[batch_res]
+
+        pend_by_style: dict[str, list[tuple[Path, str, str]]] = {STYLE_CONSTRUCT: [], STYLE_IBPV: []}
+        lookup_triples: dict[tuple[str, str, str], tuple[Path, str, str]] = {}
+        valid_triples: set[tuple[str, str, str]] = set()
+
+        for p, alb, rk in entries:
+            for st_id in (STYLE_CONSTRUCT, STYLE_IBPV):
+                cur_rank = highest_existing_rank(p.stem, st_id)
+                if cur_rank < batch_rank:
+                    pend_by_style[st_id].append((p, alb, rk))
+                for target_res, t_rank in RES_RANK.items():
+                    if cur_rank < t_rank:
+                        for alias in (rk, p.name, p.stem):
+                            lookup_triples.setdefault((alias, st_id, target_res), (p, alb, rk))
+                            valid_triples.add((alias, st_id, target_res))
+
+        prune_priorities(valid_triples)
+        st = get_state()
+
         chosen_tuple: tuple[Path, str, str] | None = None
         chosen_style: str = st["style"]
+        chosen_res: str = batch_res
         ticket_key: str = ""
 
+        # 1) Einzeltrack-Prioritäten (z.B. [1] Standard-Render oder [4] gezieltes 4K-Upgrade)
         for item in st["priority"]:
             t_key = item["track"]
             t_style = item["style"]
-            found = map_by_style[t_style].get(t_key)
+            t_res = normalize_res(item.get("res", batch_res))
+            found = lookup_triples.get((t_key, t_style, t_res))
             if found:
                 chosen_tuple = found
                 chosen_style = t_style
+                chosen_res = t_res
                 ticket_key = t_key
                 break
 
+        # 2) Reguläres +10-Batch-Kontingent in der gewählten Batch-Auflösung (1080p oder 4K)
+        pend_s1 = pend_by_style[STYLE_CONSTRUCT]
+        pend_s2 = pend_by_style[STYLE_IBPV]
         active_pending = pend_s2 if st["style"] == STYLE_IBPV else pend_s1
+
         if chosen_tuple is None and st["quota"] > 0 and active_pending:
             pref_album = st.get("album", "")
             if pref_album == ROOT_FOLDER_LABEL:
@@ -301,6 +348,7 @@ def main() -> None:
                 album_hits = []
             chosen_tuple = album_hits[0] if album_hits else active_pending[0]
             chosen_style = st["style"]
+            chosen_res = batch_res
             ticket_key = chosen_tuple[2]
 
         if chosen_tuple is not None:
@@ -316,11 +364,11 @@ def main() -> None:
 
             t_path, _alb, _rk = chosen_tuple
             active_tickets = st["quota"] + len(st["priority"])
-            open_cnt = len(pend_s2 if chosen_style == STYLE_IBPV else pend_s1)
+            res_lbl = RES_LABELS.get(chosen_res, chosen_res.upper())
 
             if is_mpv_playing():
                 write_status(
-                    f"BATCH BEREIT ({active_tickets} aktiv | {STYLE_LABELS[chosen_style]})",
+                    f"BATCH BEREIT ({active_tickets} aktiv | {STYLE_LABELS[chosen_style]} @ {res_lbl})",
                     f"Wartet auf Wiedergabe-Ende -> {t_path.name[:34]}",
                 )
                 time.sleep(3.0)
@@ -332,7 +380,7 @@ def main() -> None:
                 while get_cpu_temp() > 67.0:
                     time.sleep(4.0)
 
-            run_single_render(t_path, ticket_key, chosen_style, args.res, active_tickets, open_cnt, args.max_temp)
+            run_single_render(t_path, ticket_key, chosen_style, chosen_res, active_tickets, args.max_temp)
             continue
 
         if not active_pending and st["quota"] > 0:
@@ -340,7 +388,8 @@ def main() -> None:
 
         idle_sec = get_idle_seconds()
         rem_min = max(0.0, args.idle_minutes - (idle_sec / 60.0))
-        open_info = f"S1:{len(pend_s1)} | S2:{len(pend_s2)} | Frei:{free_disk_gb():.1f}GB"
+        res_lbl = RES_LABELS.get(batch_res, batch_res.upper())
+        open_info = f"{res_lbl} S1:{len(pend_s1)} S2:{len(pend_s2)} | Frei:{free_disk_gb():.1f}GB"
 
         if not is_mpv_playing() and idle_sec >= args.idle_minutes * 60.0:
             if not ASLEEP_FLAG.exists():
@@ -348,7 +397,10 @@ def main() -> None:
                 subprocess.run(["wlopm", "--off", "*"], env=env, check=False)
                 ASLEEP_FLAG.touch()
         else:
-            write_status(f"BEREIT ({open_info})", f"[B] +10 | [M] Stil | TV-Standby in {rem_min:.0f}m")
+            write_status(
+                f"BEREIT ({open_info})",
+                f"[B] +10 {res_lbl} | [H] 1080P/4K | [4] 4K-Upgrade | Standby {rem_min:.0f}m",
+            )
             update_telemetry(stage="IDLE", detail=f"Bereit ({open_info})")
 
         time.sleep(3.0)
