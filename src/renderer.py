@@ -432,7 +432,10 @@ def render_track(
 
     finally:
         if proc.stdin:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
         ret = proc.wait()
         vao.release()
         vbo.release()

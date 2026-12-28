@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-AIM // QUOTA-, FOLDER- & STYLE-AWARE 4K WORKER
-Unterstützt flache Album-Ordner sowie Stil (1) CONSTRUCT und Stil (2) IBPV.
+AIM // QUOTA-, FOLDER- & STYLE-AWARE 4K WORKER (HARDENED)
+Inkl. Single-Instance-Lock, 3.5-GB-Speicherplatzwächter & Schutz gegen Endlos-Crash-Schleifen.
 """
 import argparse
+import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
-import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,7 +18,7 @@ for extra in (ROOT / "src", ROOT / "tools"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
-from batch import clear_cancel, consume_one, get_cpu_temp, get_state, prune_priorities
+from batch import clear_cancel, consume_one, get_cpu_temp, get_state, prune_priorities, stop_all
 from library import (
     CACHE,
     RENDERS,
@@ -31,11 +32,18 @@ from library import (
 from telemetry import emit_log, update_telemetry
 
 STATUS_FILE = CACHE / "render_status.txt"
+WORKER_LOCK = CACHE / "aim_worker_instance.lock"
 PYTHON_BIN = ROOT / ".venv" / "bin" / "python"
 RENDERER_SCRIPT = ROOT / "src" / "renderer.py"
 
 ACTIVITY_FILE = Path(f"/tmp/aim_last_activity_{os.getuid()}")
 ASLEEP_FLAG = Path(f"/tmp/aim_tv_asleep_{os.getuid()}")
+MIN_FREE_GB = 3.5
+
+
+def free_disk_gb() -> float:
+    RENDERS.mkdir(parents=True, exist_ok=True)
+    return shutil.disk_usage(RENDERS).free / (1024 ** 3)
 
 
 def write_status(header: str, detail: str) -> None:
@@ -98,6 +106,7 @@ def cleanup_corrupt_renders() -> None:
     if not RENDERS.exists():
         return
     for part in RENDERS.glob("*.part.mp4"):
+        print(f"[CLEANUP] Entferne unfertige Datei: {part.name}", flush=True)
         part.unlink(missing_ok=True)
 
     for mp4 in sorted(RENDERS.glob("*.mp4")):
@@ -115,7 +124,7 @@ def cleanup_corrupt_renders() -> None:
             check=False,
         )
         if probe.returncode != 0 or not probe.stdout.strip():
-            print(f"[CLEANUP] Unvollständige Datei entfernt: {mp4.name}", flush=True)
+            print(f"[CLEANUP] Defekte Datei entfernt: {mp4.name}", flush=True)
             mp4.unlink(missing_ok=True)
 
 
@@ -130,7 +139,7 @@ def find_pending_by_style(res_key: str, style: str) -> list[tuple[Path, str, str
 
 def run_single_render(
     track_path: Path,
-    rel_key: str,
+    ticket_key: str,
     style: str,
     res_key: str,
     active_tickets: int,
@@ -139,7 +148,7 @@ def run_single_render(
 ) -> bool:
     st_lbl = STYLE_LABELS.get(style, "(1)")
     write_status(
-        f"{rel_key} [{st_lbl}] (Rest: {active_tickets} | Offen: {total_open})",
+        f"{track_path.name} [{st_lbl}] (Queue: {active_tickets} | Frei: {free_disk_gb():.1f}GB)",
         f"Starte {res_key.upper()} {st_lbl} ({get_cpu_temp():.1f}°C)...",
     )
     cmd = [
@@ -150,7 +159,7 @@ def run_single_render(
         "--style", style,
         "--move-inbox",
     ]
-    print(f"[WORKER] Starte {res_key.upper()} {st_lbl}: {rel_key}", flush=True)
+    print(f"[WORKER] Starte {res_key.upper()} {st_lbl}: {track_path} (Frei: {free_disk_gb():.1f} GB)", flush=True)
     proc = subprocess.Popen(cmd, start_new_session=True)
     paused = False
     thermal_pause = False
@@ -197,15 +206,27 @@ def run_single_render(
 
     touch_activity()
     if proc.returncode == 0:
-        err_msg = f"ABBRUCH {track_path.name[:26]} (Exit-Code {proc.returncode})"
-        emit_log(f"ERROR: {err_msg}")
-        update_telemetry(stage="IDLE", detail=err_msg)
-        cleanup_corrupt_renders()
-        write_status(f"FEHLER BEI {track_path.name}", f"Exit-Code {proc.returncode}")
-        stop_all_on_crash = proc.returncode in (-9, 137, 1)
-    if stop_all_on_crash:
-        from batch import stop_all
+        consume_one(ticket_key, style)
+        return True
+
+    # Vor dem Löschen der .part.mp4 freien Speicher messen -> erkennt Plattenüberlauf sicher!
+    rem_gb_at_crash = free_disk_gb()
+    cleanup_corrupt_renders()
+
+    if rem_gb_at_crash < 1.0 or free_disk_gb() < MIN_FREE_GB:
         stop_all()
+        msg = f"STOPP WEGEN SPEICHERMANGEL ({free_disk_gb():.1f} GB frei) BEI {track_path.name[:24]}"
+        emit_log(f"ERROR: {msg}")
+        write_status("SPEICHERPLATZ ERSCHÖPFT", msg)
+        update_telemetry(stage="IDLE", detail=msg)
+    else:
+        # Einzelner Track-Fehler bei genug Speicherplatz -> Ticket überspringen, damit Queue weiterläuft!
+        consume_one(ticket_key, style)
+        msg = f"ÜBERSPRINGE FEHLERHAFTEN TRACK (Code {proc.returncode}): {track_path.name[:26]}"
+        emit_log(f"WARN: {msg}")
+        write_status("TRACK-FEHLER ÜBERSPRUNGEN", msg)
+        update_telemetry(stage="IDLE", detail=msg)
+
     time.sleep(5.0)
     return False
 
@@ -216,6 +237,16 @@ def main() -> None:
     parser.add_argument("--idle-minutes", type=float, default=15.0)
     parser.add_argument("--max-temp", type=float, default=78.0)
     args = parser.parse_args()
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    lock_fh = WORKER_LOCK.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[WORKER] Es läuft bereits eine andere worker.py-Instanz -> beende Duplikat.", flush=True)
+        sys.exit(0)
+    lock_fh.write(f"{os.getpid()}\n")
+    lock_fh.flush()
 
     env = build_display_env()
     touch_activity()
@@ -230,21 +261,15 @@ def main() -> None:
 
         pend_s1 = find_pending_by_style(args.res, STYLE_CONSTRUCT)
         pend_s2 = find_pending_by_style(args.res, STYLE_IBPV)
-        map_by_style = {
-            STYLE_CONSTRUCT: {rk: (p, alb, rk) for p, alb, rk in pend_s1},
-            STYLE_IBPV: {rk: (p, alb, rk) for p, alb, rk in pend_s2},
-        }
-        stem_fallback = {
-            STYLE_CONSTRUCT: {p.stem: (p, alb, rk) for p, alb, rk in pend_s1},
-            STYLE_IBPV: {p.stem: (p, alb, rk) for p, alb, rk in pend_s2},
-        }
-
+        map_by_style: dict[str, dict[str, tuple[Path, str, str]]] = {STYLE_CONSTRUCT: {}, STYLE_IBPV: {}}
         valid_pairs: set[tuple[str, str]] = set()
-        for st_id in (STYLE_CONSTRUCT, STYLE_IBPV):
-            for rk in map_by_style[st_id]:
-                valid_pairs.add((rk, st_id))
-            for st_name in stem_fallback[st_id]:
-                valid_pairs.add((st_name, st_id))
+
+        for st_id, plist in ((STYLE_CONSTRUCT, pend_s1), (STYLE_IBPV, pend_s2)):
+            for p, alb, rk in plist:
+                for alias in (rk, p.name, p.stem):
+                    map_by_style[st_id].setdefault(alias, (p, alb, rk))
+                    valid_pairs.add((alias, st_id))
+
         prune_priorities(valid_pairs)
 
         st = get_state()
@@ -253,18 +278,18 @@ def main() -> None:
 
         chosen_tuple: tuple[Path, str, str] | None = None
         chosen_style: str = st["style"]
+        ticket_key: str = ""
 
-        # 1) Einzeltrack-Prioritäten zuerst
         for item in st["priority"]:
             t_key = item["track"]
             t_style = item["style"]
-            found = map_by_style[t_style].get(t_key) or stem_fallback[t_style].get(t_key)
+            found = map_by_style[t_style].get(t_key)
             if found:
                 chosen_tuple = found
                 chosen_style = t_style
+                ticket_key = t_key
                 break
 
-        # 2) Allgemeines +10-Kontingent (bevorzugt aktiven Album-Ordner, falls gesetzt)
         active_pending = pend_s2 if st["style"] == STYLE_IBPV else pend_s1
         if chosen_tuple is None and st["quota"] > 0 and active_pending:
             pref_album = st.get("album", "")
@@ -276,9 +301,20 @@ def main() -> None:
                 album_hits = []
             chosen_tuple = album_hits[0] if album_hits else active_pending[0]
             chosen_style = st["style"]
+            ticket_key = chosen_tuple[2]
 
         if chosen_tuple is not None:
-            t_path, _alb, rel_key = chosen_tuple
+            avail_gb = free_disk_gb()
+            if avail_gb < MIN_FREE_GB:
+                stop_all()
+                msg = f"QUEUE GESTOPPT: NUR {avail_gb:.1f} GB FREI (MIND. {MIN_FREE_GB:.1f} GB NÖTIG)"
+                emit_log(f"disk_guard: {msg}")
+                write_status("SPEICHERPLATZ ZU KNAPP", msg)
+                update_telemetry(stage="IDLE", detail=msg)
+                time.sleep(5.0)
+                continue
+
+            t_path, _alb, _rk = chosen_tuple
             active_tickets = st["quota"] + len(st["priority"])
             open_cnt = len(pend_s2 if chosen_style == STYLE_IBPV else pend_s1)
 
@@ -296,18 +332,7 @@ def main() -> None:
                 while get_cpu_temp() > 67.0:
                     time.sleep(4.0)
 
-            free_gb = shutil.disk_usage(RENDERS).free / (1024 ** 3)
-            if free_gb < 4.0:
-                from batch import stop_all
-                stop_all()
-                msg = f"RENDER GESTOPPT: NUR NOCH {free_gb:.1f} GB FREI AUF DATENTRÄGER!"
-                emit_log(f"disk_guard: {msg}")
-                write_status("SPEICHERPLATZ VOLL (<4 GB)", "Bitte Platz schaffen oder externe SSD mounten.")
-                update_telemetry(stage="IDLE", detail=msg)
-                time.sleep(5.0)
-                continue
-            
-            run_single_render(t_path, rel_key, chosen_style, args.res, active_tickets, open_cnt, args.max_temp)
+            run_single_render(t_path, ticket_key, chosen_style, args.res, active_tickets, open_cnt, args.max_temp)
             continue
 
         if not active_pending and st["quota"] > 0:
@@ -315,7 +340,7 @@ def main() -> None:
 
         idle_sec = get_idle_seconds()
         rem_min = max(0.0, args.idle_minutes - (idle_sec / 60.0))
-        open_info = f"S1:{len(pend_s1)} offen | S2:{len(pend_s2)} offen"
+        open_info = f"S1:{len(pend_s1)} | S2:{len(pend_s2)} | Frei:{free_disk_gb():.1f}GB"
 
         if not is_mpv_playing() and idle_sec >= args.idle_minutes * 60.0:
             if not ASLEEP_FLAG.exists():
