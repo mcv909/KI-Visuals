@@ -18,3 +18,4 @@ renders/
 *.mov
 *.npz
 .vscode/
+*.mp4
