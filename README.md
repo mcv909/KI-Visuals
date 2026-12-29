@@ -8,7 +8,7 @@ Das System verbindet eine **Offline-Audio-Dekonstruktion (inkl. 2,0 s Lookahead)
 
 Beide Stile teilen sich denselben Audio- und NPU-Cache (`.npz` / `.choreo.npz`) und koexistieren ohne erneute Analyse nebeneinander (`4K:1`, `4K:2`, `4K:1+2`).
 
-![AIM Constructivist Media Deck](docs/deck-preview.jpg)
+![AIM Constructivist Media Deck](docs/deck-preview.png)
 
 ---
 
