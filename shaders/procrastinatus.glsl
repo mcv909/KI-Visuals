@@ -512,7 +512,7 @@ float hihatEnergyAt(float ageSec) {
 
 // 15 (GYRO_SPIKE / v2) & 16 (GYRO_SPIKE_INV / v3):
 // Im 3D-Raum gekippte, metallisch glänzende Wellenscheibe mit starker Schärfentiefe (Kick)
-// + abgelöste, nach außen auffächernde Burst-Strahlen im 30°-Kegel (Tonhöhe = Winkel, Dauer = Länge).
+// + durchgehende, im Zentrum verankerte Einzelstrahlen im 30°-Kegel (Default-Zittern + Takt-Auffächerung).
 vec3 renderGyroSpike(vec2 p, float px, bool invMode) {
     // Feste 3D-Hauptachse nach rechts oben (~35.6°) + orthogonale Ellipsen-Hauptachse
     const vec2 N_DIR = vec2(0.8131, 0.5821);
@@ -536,7 +536,7 @@ vec3 renderGyroSpike(vec2 p, float px, bool invMode) {
         bodyMass = 0.30;
     }
 
-    // Scheibenmittelpunkt atmet minimal entlang der Achse; Bursts starten exakt dort
+    // Scheibenmittelpunkt atmet minimal entlang der Achse; alle Strahlen entspringen exakt hier
     vec2 center = vec2(-0.025, -0.018) - N_DIR * (0.024 * kDrive);
     vec2 rel = p - center;
     float along = dot(rel, N_DIR);
@@ -609,107 +609,127 @@ vec3 renderGyroSpike(vec2 p, float px, bool invMode) {
         col += CHROME_HI * specSheen * 0.42;
     }
 
-    // --- Nicht-durchgehende Burst-Strahlen im 30°-Kegel (+/-15° um +N_DIR) ---
-    if (u_focus.y > 0.05) {
-        float rRay = length(rel);
+    // --- Durchgehende, zitternde & im Takt auffächernde Einzelstrahlen (max. 30°-Kegel) ---
+    float rRay = length(rel);
+    const float MAX_HALF_CONE = 0.261799; // +/-15° = 30° maximaler Strahlkegel
+
+    bool useHihat = (u_focus.y > 0.05);
+    bool useClick = (!useHihat && u_focus.z > 0.05);
+    float cmdDrive = useHihat ? u_channels_focused.y : (useClick ? u_channels_focused.z : 0.0);
+
+    // Vibrations-Frequenz steigt mit der Tonhöhe/Schärfe (26 Hz Grundzittern bis ~58 Hz Hochton-Flimmern)
+    float freqDrive = clamp(0.30 + 0.45 * u_centroid + 0.35 * u_high, 0.0, 1.0);
+    float vibHz     = mix(26.0, 58.0, freqDrive);
+    float vibTick   = floor(u_time * vibHz);
+    float idleTick  = floor(u_time * 11.0);
+    float syncStep  = (useHihat || useClick) ? floor(u_glitch_step) : floor(u_beat_step * u_focus.x);
+
+    if (rRay > 0.0018 && along > -0.010) {
         float dTheta = atan(perp, along);
-        const float MAX_HALF_CONE = 0.261799; // Exakt +/-15° = 30° maximaler Strahlkegel
 
-        // 4K Early-Out außerhalb des 30°-Korridors
-        if (rRay > 0.002 && rRay < 1.30 && along > -0.01 && abs(dTheta) < (MAX_HALF_CONE + 0.065)) {
-            float burstCore = 0.0;
-            float burstRim  = 0.0;
-            float rootPulse = 0.0;
+        // 4K Early-Out außerhalb des 30°-Kegels
+        if (abs(dTheta) < (MAX_HALF_CONE + 0.045)) {
+            float rayCore  = 0.0;
+            float rayGlint = 0.0;
+            float taperRoot = smoothstep(0.0015, 0.016, rRay);
+            float aa = px * 1.35 + 0.0012 * smoothstep(0.45, 1.25, rRay);
 
-            for (int b = 0; b < 12; b++) {
-                vec4 bev = u_hihat_ev[b];
-                float age = bev.x;
-                float str = bev.y;
-                if (age < 0.0 || age >= 0.85 || str < 0.06) continue;
+            // 1) DEFAULT-STRAHL (1 Hauptnadel + 2 feine Fasern): zittert permanent & fächert leicht random auf,
+            //    reißt aber bei Musikkommandos im Takt kräftig mit auf.
+            for (int f = 0; f < 3; f++) {
+                float ff = float(f);
+                // Im Ruhemodus blitzen die 2 Nebenfasern unregelmäßig kurz auf und verschwinden wieder
+                float idleAlive = (f == 0) ? 1.0 : step(0.32 - 0.30 * cmdDrive, hash11(idleTick * 7.3 + ff * 19.1 + u_seed));
+                if (idleAlive < 0.5) continue;
 
-                // Schneller Radial-Vorabcheck vor den Textur-Zugriffen
-                float speed = 1.85 + 0.25 * str;
-                float rHead = age * speed;
-                float minTail = max(0.0, (age - (0.335 + 0.025 * str)) * speed);
-                if (rRay > rHead + 0.025 || rRay < minTail - 0.02) continue;
+                float rndDrift = (hash11(idleTick * 3.7 + ff * 23.3 + u_seed) - 0.5) * (0.014 + 0.036 * ff);
+                float taktJump = (hash11(syncStep * 5.9 + ff * 13.7 + u_seed) - 0.5) * (0.095 * cmdDrive);
+                float microVib = (hash11(vibTick * 11.3 + ff * 31.7 + u_seed) - 0.5) * (0.009 + 0.028 * cmdDrive);
 
-                // 1) Tonhöhe im exakten Treffer-Frame -> Abstrahlwinkel im 30°-Kegel
-                float histHit = clamp((age * 60.0 + 0.5) / 64.0, 0.008, 0.985);
-                float e0 = specRaw(0.54, histHit); // ~760 Hz  (Snare-Bauch)
-                float e1 = specRaw(0.65, histHit); // ~1.5 kHz (Snare-Crack / Rim)
-                float e2 = specRaw(0.76, histHit); // ~3.1 kHz (Clap / Präsenz)
-                float e3 = specRaw(0.86, histHit); // ~5.8 kHz (Closed Hi-Hat)
-                float e4 = specRaw(0.96, histHit); // ~11 kHz  (Open Hat / Air)
+                float fAngle = clamp(rndDrift + taktJump + microVib, -MAX_HALF_CONE * 0.90, MAX_HALF_CONE * 0.90);
+                float slopeW = (f == 0)
+                    ? (0.0022 + 0.0095 * cmdDrive)
+                    : (0.0011 + 0.0038 * cmdDrive);
+                float halfW = 0.00032 + rRay * slopeW;
 
-                float eSum = e0 + e1 + e2 + e3 + e4 + 1e-4;
-                float rawPitch = (0.00 * e0 + 0.25 * e1 + 0.50 * e2 + 0.75 * e3 + 1.00 * e4) / eSum;
-                float pitchSigned = clamp((rawPitch - 0.52) * 2.5 + (bev.z - 0.5) * 0.16, -1.0, 1.0);
-                float rayAngle = pitchSigned * (MAX_HALF_CONE * 0.86);
-
-                // 2) Echte Ausschwingdauer (Sustain) -> Länge des abgelösten Burst-Strahls
-                float ePeak = max(0.08, 0.25 * e1 + 0.30 * e2 + 0.35 * e3 + 0.30 * e4);
-                float durSec = 0.046 + 0.024 * str;
-                bool ringing = true;
-
-                if (ringing && age >= 0.045) {
-                    if (hihatEnergyAt(age - 0.045) > ePeak * 0.48) durSec += 0.055; else ringing = false;
+                float distSigned = (dTheta - fAngle) * rRay;
+                float distAbs = abs(distSigned);
+                if (distAbs < halfW + aa * 3.0) {
+                    float fAlpha = (f == 0) ? (0.72 + 0.28 * cmdDrive) : (0.42 + 0.55 * cmdDrive);
+                    float cMask = smoothstep(halfW + aa, max(0.0, halfW - aa * 0.7), distAbs) * taperRoot * fAlpha;
+                    float gMask = smoothstep(halfW + aa * 2.3, halfW + aa * 0.15, distSigned)
+                                * smoothstep(halfW - aa * 1.3, halfW + aa * 0.15, distSigned)
+                                * taperRoot * fAlpha;
+                    rayCore  = max(rayCore, cMask);
+                    rayGlint = max(rayGlint, gMask);
                 }
-                if (ringing && age >= 0.095) {
-                    if (hihatEnergyAt(age - 0.095) > ePeak * 0.40) durSec += 0.065; else ringing = false;
-                }
-                if (ringing && age >= 0.160) {
-                    if (hihatEnergyAt(age - 0.160) > ePeak * 0.34) durSec += 0.075; else ringing = false;
-                }
-                if (ringing && age >= 0.235) {
-                    if (hihatEnergyAt(age - 0.235) > ePeak * 0.28) durSec += 0.085;
-                }
+            }
 
-                float rTail = max(0.0, (age - durSec) * speed);
-                if (rRay < rTail - 0.015) continue;
+            // 2) EINZELNE TAKT-STRAHLEN: erscheinen exakt pro Musikkommando, zittern im Fächer & verschwinden wieder
+            if (useHihat || useClick) {
+                for (int b = 0; b < 12; b++) {
+                    vec4 bev = useHihat ? u_hihat_ev[b] : u_click_ev[b];
+                    float age = bev.x;
+                    float str = bev.y;
+                    if (age < 0.0 || str < 0.06) continue;
 
-                // 3) Startet spitz im Zentrum und fächert nach außen konisch auf
-                float halfW = 0.0009 + rRay * (0.011 + 0.021 * str);
-                float distPerp = abs(dTheta - rayAngle) * rRay;
-                if (distPerp > halfW + px * 5.0) continue;
+                    // Kurze Lebensdauer pro Schlag -> das Strahlen-Aufkommen pulsiert direkt mit der Hit-Dichte
+                    float life = 0.085 + 0.27 * str * (0.55 + 0.65 * bev.z);
+                    if (age >= life) continue;
 
-                float segLen = max(0.025, rHead - rTail);
-                float headCap = 1.0 - smoothstep(rHead - min(0.035, segLen * 0.35), rHead + px * 2.0, rRay);
-                float tailCap = (rTail <= 0.001)
-                    ? smoothstep(0.0, 0.014, rRay)
-                    : smoothstep(rTail - px * 2.0, rTail + min(0.045, segLen * 0.45), rRay);
-                float segMask = headCap * tailCap;
-                if (segMask <= 0.001) continue;
+                    float u = age / life;
+                    float env = smoothstep(0.0, 0.05, u) * pow(1.0 - u, 1.30);
 
-                float edgeSoft = px * 1.4 + 0.0045 * smoothstep(0.55, 1.15, rRay);
-                float fadeOut  = (1.0 - smoothstep(0.70, 0.85, age)) * (0.55 + 0.45 * str);
+                    // Bei starken Hits (>= 0.52) spaltet sich das Kommando in 2 getrennte Einzelstrahlen auf
+                    int subRays = (str > 0.52) ? 2 : 1;
+                    for (int s = 0; s < 2; s++) {
+                        if (s >= subRays) break;
+                        float fs = float(s);
+                        float hBase = hash11(bev.w * 17.3 + fs * 41.9 + u_seed);
+                        float hOut  = hash11(bev.w * 29.7 + fs * 13.1);
 
-                float core = smoothstep(halfW + edgeSoft, max(0.0, halfW - edgeSoft * 0.8), distPerp) * segMask * fadeOut;
-                float rimHi = smoothstep(halfW + edgeSoft * 2.2, halfW + edgeSoft * 0.2, distPerp)
-                            * (1.0 - smoothstep(halfW - edgeSoft * 0.4, max(0.0, halfW - edgeSoft * 2.0), distPerp))
-                            * segMask * fadeOut;
+                        // Straffes Kernbündel + gelegentliche Ausreißer-Strahlen bis an die 15°-Kegelgrenze
+                        float spreadScale = (hOut > 0.80) ? 0.94 : (0.18 + 0.52 * str);
+                        float baseAngle = (hBase - 0.5) * 2.0 * MAX_HALF_CONE * spreadScale;
 
-                burstCore = max(burstCore, core);
-                burstRim  = max(burstRim, rimHi * (0.55 + 0.45 * str));
+                        // Takt-Rastung + hochfrequentes Zittern während der Lebensdauer
+                        float taktNudge = (hash11(syncStep * 9.1 + bev.w + fs * 7.0) - 0.5) * 0.032 * str;
+                        float vibAmp    = (0.008 + 0.026 * str * freqDrive) * (0.4 + 0.6 * env);
+                        float rayVib    = (hash11(vibTick * 13.7 + bev.w * 3.1 + fs * 19.0) - 0.5) * vibAmp;
 
-                // Kurzer Ursprungs-Impuls im Scheibenauge solange der Strahl noch am Zentrum hängt
-                if (rTail <= 0.004) {
-                    rootPulse = max(rootPulse, (1.0 - smoothstep(0.002, 0.020, rRay)) * str);
+                        float rayAngle = clamp(baseAngle + taktNudge + rayVib, -MAX_HALF_CONE * 0.96, MAX_HALF_CONE * 0.96);
+                        float widthVar = 0.45 + 0.85 * hash11(bev.w * 7.7 + fs * 5.3);
+                        float halfW = 0.00028 + rRay * (0.0012 + 0.0068 * str * widthVar) * env;
+
+                        float distSigned = (dTheta - rayAngle) * rRay;
+                        float distAbs = abs(distSigned);
+                        if (distAbs > halfW + aa * 3.0) continue;
+
+                        float rAlpha = (0.55 + 0.45 * str) * smoothstep(1.0, 0.22, u);
+                        float cMask = smoothstep(halfW + aa, max(0.0, halfW - aa * 0.7), distAbs) * taperRoot * rAlpha;
+                        float gMask = smoothstep(halfW + aa * 2.4, halfW + aa * 0.15, distSigned)
+                                    * smoothstep(halfW - aa * 1.3, halfW + aa * 0.15, distSigned)
+                                    * taperRoot * rAlpha;
+
+                        rayCore  = max(rayCore, cMask);
+                        rayGlint = max(rayGlint, gMask * (0.55 + 0.45 * str));
+                    }
                 }
             }
 
             // Hartes Kegel-Limit bei exakt 30° (+/-15°)
-            float coneClip = 1.0 - smoothstep(MAX_HALF_CONE - 0.008, MAX_HALF_CONE + 0.004, abs(dTheta));
-            burstCore *= coneClip;
-            burstRim  *= coneClip;
+            float coneClip = 1.0 - smoothstep(MAX_HALF_CONE - 0.006, MAX_HALF_CONE + 0.004, abs(dTheta));
+            rayCore  *= coneClip;
+            rayGlint *= coneClip;
 
-            // Über dunklen Lackringen metallisch aufhellen, vor hellem Hintergrund tiefschwarze Tinte
-            float bgLum = dot(col, vec3(0.30, 0.59, 0.11));
-            vec3 rayBodyCol = mix(vec3(0.54, 0.66, 0.76), INK_DARK, smoothstep(0.14, 0.36, bgLum));
-
-            col = mix(col, rayBodyCol, clamp(max(burstCore, rootPulse * 0.65), 0.0, 1.0));
-            col += CHROME_HI * burstRim * 0.85;
+            col = mix(col, INK_DARK, clamp(rayCore, 0.0, 1.0));
+            col += CHROME_HI * rayGlint * (1.0 - rayCore * 0.45) * 0.82;
         }
     }
+
+    // Feiner Ursprungs-Ankerpunkt direkt im Scheibenauge
+    float rootPin = (1.0 - smoothstep(0.0012, 0.009 + 0.008 * cmdDrive, rRay)) * (0.45 + 0.55 * cmdDrive);
+    col = mix(col, INK_DARK, clamp(rootPin, 0.0, 0.85));
 
     return clamp(col, 0.0, 1.0);
 }
