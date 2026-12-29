@@ -1,5 +1,7 @@
 # KI-Visuals // Hailo-10H Constructivist & IBPV 4K60 AV-Engine
 
+https://github.com/user-attachments/assets/a09ab59a-ce3a-4c91-bd69-469abd635a77
+
 Deterministische 4K60-Audiovisual-Pipeline und Vollbild-Mediacenter für Minimal Techno, Acid und IDM auf dem **Raspberry Pi 5** mit **Raspberry Pi AI HAT+ 2 (Hailo-10H)**.
 
 Das System verbindet eine **Offline-Audio-Dekonstruktion (inkl. 2,0 s Lookahead)** mit **NPU-gestützter Szenen-Choreografie** auf dem Hailo-10H und zwei umschaltbaren **4K60-GLSL-Engines**:
